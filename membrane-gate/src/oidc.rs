@@ -105,15 +105,13 @@ impl OperatorOidc {
             return Err(denied("token too large"));
         }
         let header = decode_header(token).map_err(|_| denied("invalid token header"))?;
-        if header.alg != Algorithm::RS256 {
-            return Err(denied("RS256 required"));
-        }
+        crate::jwt_verify::check_header_alg(header.alg).map_err(denied)?;
         let kid = header
             .kid
             .filter(|s| !s.is_empty() && s.len() <= 256)
             .ok_or_else(|| denied("kid required"))?;
-        let key = self.key(&kid).await?;
-        let mut validation = Validation::new(Algorithm::RS256);
+        let key = self.key(&kid, header.alg).await?;
+        let mut validation = Validation::new(header.alg);
         validation.leeway = 0;
         validation.validate_nbf = true;
         validation.set_required_spec_claims(&["iss", "aud", "exp", "sub"]);
@@ -151,7 +149,7 @@ impl OperatorOidc {
             expires_at: expiry,
         })
     }
-    async fn key(&self, kid: &str) -> Result<DecodingKey, GateError> {
+    async fn key(&self, kid: &str, alg: Algorithm) -> Result<DecodingKey, GateError> {
         let mut cache = self.cache.lock().await;
         let fresh = cache.keys.as_ref().is_some_and(|(_, fetched)| {
             fetched.elapsed() < Duration::from_secs(self.config.cache_ttl_secs)
@@ -183,26 +181,7 @@ impl OperatorOidc {
         let key = keys
             .find(kid)
             .ok_or_else(|| denied("unknown signing key"))?;
-        use jsonwebtoken::jwk::{AlgorithmParameters, KeyAlgorithm, KeyOperations, PublicKeyUse};
-        if !matches!(key.algorithm, AlgorithmParameters::RSA(_))
-            || key
-                .common
-                .key_algorithm
-                .is_some_and(|a| a != KeyAlgorithm::RS256)
-            || key
-                .common
-                .public_key_use
-                .as_ref()
-                .is_some_and(|u| *u != PublicKeyUse::Signature)
-            || key
-                .common
-                .key_operations
-                .as_ref()
-                .is_some_and(|ops| !ops.contains(&KeyOperations::Verify))
-        {
-            return Err(denied("JWKS key is not an RS256 verification key"));
-        }
-        DecodingKey::from_jwk(key).map_err(|_| denied("invalid RSA key"))
+        crate::jwt_verify::verification_key(key, alg).map_err(denied)
     }
     async fn fetch_keys(&self) -> Result<JwkSet, GateError> {
         let mut response = self
@@ -421,6 +400,8 @@ mod tests {
     fn jwks(kid: &str) -> Value {
         serde_json::from_str(match kid {
             "a" => include_str!("../tests/fixtures/oidc-a.json"),
+            "ec" => include_str!("../tests/fixtures/oidc-ec.json"),
+            "ed" => include_str!("../tests/fixtures/oidc-ed.json"),
             _ => include_str!("../tests/fixtures/oidc-b.json"),
         })
         .unwrap()
@@ -470,14 +451,23 @@ mod tests {
         serde_json::json!({"iss":"https://idp.example/tenant", "aud":"membrane-operator", "sub":"alice", "exp":now+3600,"nbf":now-1})
     }
     fn token(kid: &str, claims: &Value) -> String {
-        let pem = if kid == "a" {
-            include_bytes!("../tests/fixtures/oidc-a.pem").as_slice()
-        } else {
-            include_bytes!("../tests/fixtures/oidc-b.pem").as_slice()
-        };
-        let mut header = Header::new(Algorithm::RS256);
+        token_alg(kid, Algorithm::RS256, claims)
+    }
+    fn token_alg(kid: &str, alg: Algorithm, claims: &Value) -> String {
+        let mut header = Header::new(alg);
         header.kid = Some(kid.into());
-        encode(&header, claims, &EncodingKey::from_rsa_pem(pem).unwrap()).unwrap()
+        let key =
+            match kid {
+                "a" => EncodingKey::from_rsa_pem(include_bytes!("../tests/fixtures/oidc-a.pem"))
+                    .unwrap(),
+                "ec" => EncodingKey::from_ec_pem(include_bytes!("../tests/fixtures/oidc-ec.pem"))
+                    .unwrap(),
+                "ed" => EncodingKey::from_ed_pem(include_bytes!("../tests/fixtures/oidc-ed.pem"))
+                    .unwrap(),
+                _ => EncodingKey::from_rsa_pem(include_bytes!("../tests/fixtures/oidc-b.pem"))
+                    .unwrap(),
+            };
+        encode(&header, claims, &key).unwrap()
     }
     async fn advance_refresh(auth: &OperatorOidc, expire: bool) {
         let mut cache = auth.cache.lock().await;
@@ -511,6 +501,58 @@ mod tests {
         c["oid"] = serde_json::json!(["alice"]);
         assert!(auth.validate(&token("a", &c)).await.is_err());
     }
+    #[tokio::test]
+    async fn es256_and_eddsa_validate_and_mismatched_keys_fail_closed() {
+        let idp = idp().await;
+        // ES256 with a matching EC key.
+        *idp.keys.lock().unwrap() = jwks("ec");
+        let auth = OperatorOidc::build(config(&idp, "operator"), "operator", true).unwrap();
+        let es = token_alg("ec", Algorithm::ES256, &claims());
+        assert_eq!(auth.validate(&es).await.unwrap().operator, "operator");
+        // EdDSA with a matching Ed25519 key.
+        *idp.keys.lock().unwrap() = jwks("ed");
+        let auth = OperatorOidc::build(config(&idp, "operator"), "operator", true).unwrap();
+        let ed = token_alg("ed", Algorithm::EdDSA, &claims());
+        assert_eq!(auth.validate(&ed).await.unwrap().operator, "operator");
+        // ES256 header riding an RSA key.
+        *idp.keys.lock().unwrap() = jwks("a");
+        let auth = OperatorOidc::build(config(&idp, "operator"), "operator", true).unwrap();
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some("a".into());
+        let confused = encode(
+            &header,
+            &claims(),
+            &EncodingKey::from_ec_pem(include_bytes!("../tests/fixtures/oidc-ec.pem")).unwrap(),
+        )
+        .unwrap();
+        assert!(auth.validate(&confused).await.is_err(), "ES256 on RSA key");
+        // EdDSA header riding an EC key.
+        *idp.keys.lock().unwrap() = jwks("ec");
+        let auth = OperatorOidc::build(config(&idp, "operator"), "operator", true).unwrap();
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some("ec".into());
+        let confused = encode(
+            &header,
+            &claims(),
+            &EncodingKey::from_ed_pem(include_bytes!("../tests/fixtures/oidc-ed.pem")).unwrap(),
+        )
+        .unwrap();
+        assert!(auth.validate(&confused).await.is_err(), "EdDSA on EC key");
+        // A declared key algorithm that contradicts the token header.
+        let mut mismatched = jwks("ec");
+        mismatched["keys"][0]["alg"] = Value::from("RS256");
+        *idp.keys.lock().unwrap() = mismatched;
+        let auth = OperatorOidc::build(config(&idp, "operator"), "operator", true).unwrap();
+        let es = token_alg("ec", Algorithm::ES256, &claims());
+        assert!(auth.validate(&es).await.is_err(), "declared alg mismatch");
+        // A curve other than P-256 never verifies under ES256.
+        let mut wrong_curve = jwks("ec");
+        wrong_curve["keys"][0]["crv"] = Value::from("P-384");
+        *idp.keys.lock().unwrap() = wrong_curve;
+        let auth = OperatorOidc::build(config(&idp, "operator"), "operator", true).unwrap();
+        assert!(auth.validate(&es).await.is_err(), "P-384 under ES256");
+    }
+
     #[tokio::test]
     async fn wrong_issuer_audience_expiry_nbf_missing_and_alg_fail_closed() {
         let idp = idp().await;

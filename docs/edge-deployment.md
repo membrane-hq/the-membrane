@@ -39,7 +39,7 @@ cache_ttl_secs: 300
 
 With the file present, every production route (`/v1/chat/completions`,
 `/v1/tools/invoke`, `/v1/spend/chat`, the operator IAC exchange and the
-approval endpoints) must carry a valid RS256 assertion from the pinned
+approval endpoints) must carry a valid RS256, ES256 or EdDSA assertion from the pinned
 issuer and audience in the configured header. `/health` stays open for edge
 and operator probes. The check is fail closed at every step: invalid
 configuration stops startup; a missing, malformed, expired, wrong-key or
@@ -79,7 +79,7 @@ anywhere real.
 
 The example values match Cloudflare Access, which issues the assertion after
 its own authentication and serves its keys at the pinned certs URL. Any
-issuer that mints RS256 tokens for a pinned audience works the same way.
+issuer that mints RS256, ES256 or EdDSA tokens for a pinned audience works the same way.
 Protect the config file as operator authority; it is read at startup, so
 restart to change it. Omit the variable to disable the check entirely.
 
