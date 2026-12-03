@@ -1,0 +1,34 @@
+[package]
+name = "membrane-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+membrane-core = { path = "../membrane-core" }
+membrane-gate = { path = "../membrane-gate" }
+
+[[bin]]
+name = "fuzz_tool_invoke_request"
+path = "fuzz_targets/tool_invoke_request.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_registry_yaml"
+path = "fuzz_targets/registry_yaml.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_iac_json"
+path = "fuzz_targets/iac_json.rs"
+test = false
+doc = false
+
+[workspace]

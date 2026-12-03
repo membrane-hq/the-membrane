@@ -41,3 +41,7 @@ Desktop.ini
 *~
 .idea/
 .vscode/
+
+# cargo-fuzz local run output
+fuzz/corpus/
+fuzz/artifacts/
