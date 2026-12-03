@@ -2,7 +2,7 @@
 
 The Membrane is a fail-closed authorization gateway for AI agents with production write access. Every model and tool call needs a live, signed, time-bounded scope; each action writes a tamper-evident receipt; broken continuity blocks or severs the agent.
 
-The Membrane began with the concept of a firewall between human cognition and AI silicon, developed in the [cognitive boundary research](docs/whitepaper.md); the agent gate applies that boundary to model and tool calls.
+The Membrane began with the concept of a firewall between human cognition and AI silicon, developed in the [cognitive boundary research](research/whitepaper.md); the agent gate applies that boundary to model and tool calls.
 
 **Public landing:** [themembrane.org](https://themembrane.org) · source in [membrane-hq/membrane-site](https://github.com/membrane-hq/membrane-site)
 
@@ -36,6 +36,7 @@ The repo also includes a demo of the operator workflow: authorization checks and
 | [docs/approval-gates.md](docs/approval-gates.md) | Holding out-of-scope tool calls for operator approval |
 | [docs/operator-oidc.md](docs/operator-oidc.md) | Operator identity through an IdP (Okta, Entra ID) |
 | [docs/edge-deployment.md](docs/edge-deployment.md) | Edge assertions and the required-path deployment |
+| [docs/deploy-boundary-e2e.md](docs/deploy-boundary-e2e.md) | Deploy-boundary end-to-end proof: approval, pre-dispatch recheck and executor |
 | [docs/operator-dashboard.md](docs/operator-dashboard.md) | Local operator audit dashboard and held-call decisions |
 | [docs/policy-as-code.md](docs/policy-as-code.md) | Channel registry as code: validate, diff, apply |
 | [docs/durable-journal.md](docs/durable-journal.md) | Durable intent journal and upstream reconciliation |
@@ -51,12 +52,9 @@ The repo also includes a demo of the operator workflow: authorization checks and
 | [docs/merkle-trees.md](docs/merkle-trees.md) | Merkle constructions: set commitments and the ordered receipt log tree |
 | [docs/cryptography.md](docs/cryptography.md) | Cryptographic inventory: algorithms in use, quantum status, CNSA 2.0 targets |
 | [membrane-hq/membrane-site](https://github.com/membrane-hq/membrane-site) | Public site repository ([themembrane.org](https://themembrane.org)) |
-| [docs/whitepaper.md](docs/whitepaper.md) | Cognitive-boundary research specification (not operator documentation) |
-| [docs/appendix-open-research.md](docs/appendix-open-research.md) | Open-source BCI stacks, security research, Phase 0 path |
-| [docs/the-membrane-complete.md](docs/the-membrane-complete.md) | Single-file edition (whitepaper + Appendix B) |
-| [docs/the-membrane-complete.pdf](docs/the-membrane-complete.pdf) | Research PDF with table of contents (not operator documentation) |
+| [research/](research/) | Cognitive-boundary research: whitepaper, open-research appendix, single-file edition and PDF (not operator documentation) |
 
-Rebuild MD/PDF: `./scripts/build-paper.sh`
+Rebuild research MD/PDF: `./scripts/build-paper.sh`
 
 ## Core idea
 
@@ -201,13 +199,9 @@ GitHub is day-to-day; Grasp is the decentralized backup remote.
 
 ---
 
-## Architecture & research
+## Architecture
 
-Protocol foundations, attestation bus details, BCI channel research and the zk roadmap are documented below.
-
-**Foundations:** SHA-256 Merkle commitments, signed Chain Proof receipts, TEE attestation, and web-of-trust witnesses, with zk-STARK proofs on the roadmap. Optional daily [OpenTimestamps](https://opentimestamps.org/) rollups provide independently verifiable audit time. The same fail-closed boundary model can extend to local AI, cloud inference, BCI telemetry, and other exogenous channels without splitting the product.
-
-**Phase 0 sketch (no invasive implant required):** OpenBCI or Muse → [Lab Streaming Layer](https://github.com/sccn/labstreaminglayer) → local TEE prover → optional local LLM session gate → self-hosted attestation bus → daily OTS rollup → fail closed on stale/missing attestation. See [appendix-open-research.md](docs/appendix-open-research.md).
+**Foundations:** SHA-256 Merkle commitments, signed Chain Proof receipts, TEE attestation, and web-of-trust witnesses, with zk-STARK proofs on the roadmap. Optional daily [OpenTimestamps](https://opentimestamps.org/) rollups provide independently verifiable audit time. The same fail-closed boundary model can extend to local AI, cloud inference, BCI telemetry, and other exogenous channels without splitting the product; the cognitive-boundary whitepaper and BCI channel research live in [research/](research/).
 
 ### Attestation bus (Nostr kinds)
 

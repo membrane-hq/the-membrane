@@ -868,7 +868,7 @@ The Membrane uses **SHA-256 binary Merkle trees** wherever bulk data is committe
 | **Bus** | `H(0x01 \|\| canonical_event_bytes_i)` | `bus_root` in CP public inputs | Node + WoT (recompute from event log) |
 | **CP chain rollup** | `H(0x02 \|\| cp_hash_i)` | `cp_chain_root` in cold-anchor bundle | OTS / Arweave / L2 verifiers |
 
-The Membrane specifies two constructions. The **set commitment tree** (§5.1.1) is what the trees above use. The **ordered log tree** (§5.1.2) commits to an append-only sequence and carries inclusion and consistency proofs; the receipt log and the roots that cold anchors commit to use it. Byte-level formats, proof encodings and test vectors live in [merkle-trees.md](./merkle-trees.md).
+The Membrane specifies two constructions. The **set commitment tree** (§5.1.1) is what the trees above use. The **ordered log tree** (§5.1.2) commits to an append-only sequence and carries inclusion and consistency proofs; the receipt log and the roots that cold anchors commit to use it. Byte-level formats, proof encodings and test vectors live in [merkle-trees.md](../docs/merkle-trees.md).
 
 #### 5.1.1 Set commitment tree
 
