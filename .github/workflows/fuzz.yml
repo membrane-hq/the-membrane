@@ -11,21 +11,20 @@ permissions:
 jobs:
   parsers:
     runs-on: ubuntu-latest
+    env:
+      # rust-toolchain.toml pins the repo default; the env var beats the
+      # toolchain file in rustup's precedence, so cargo-fuzz gets nightly.
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v7
-      # cargo-fuzz needs nightly; say so explicitly. rust-toolchain.toml pins
-      # the default toolchain repo-wide, and the toolchain file wins over the
-      # @nightly ref but not over an explicit input.
       - uses: dtolnay/rust-toolchain@nightly
-        with:
-          toolchain: nightly
+      # Prebuilt binary: no compile, no crates.io resolve, no toolchain
+      # sensitivity. (cargo install cargo-fuzz --locked flaked on CI.)
+      - uses: taiki-e/install-action@cargo-fuzz
       - uses: actions/cache@v5
         with:
-          path: |
-            ~/.cargo/bin
-            fuzz/target
-          key: fuzz-${{ runner.os }}-${{ hashFiles('fuzz/Cargo.toml') }}
-      - run: cargo install cargo-fuzz --locked
+          path: fuzz/target
+          key: fuzz-v2-${{ runner.os }}-${{ hashFiles('fuzz/Cargo.toml') }}
       # Short smoke fuzz on every change; long runs happen out of band.
       - run: cargo fuzz run fuzz_tool_invoke_request -- -max_total_time=120 -timeout=10
       - run: cargo fuzz run fuzz_registry_yaml -- -max_total_time=120 -timeout=10
