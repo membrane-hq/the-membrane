@@ -26,6 +26,11 @@ jobs:
           path: fuzz/target
           key: fuzz-v2-${{ runner.os }}-${{ hashFiles('fuzz/Cargo.toml') }}
       # Short smoke fuzz on every change; long runs happen out of band.
-      - run: cargo fuzz run fuzz_tool_invoke_request -- -max_total_time=120 -timeout=10
+      - run: |
+          cargo fuzz run fuzz_tool_invoke_request -- -max_total_time=120 -timeout=10 2>&1 | tee /tmp/f1.log || {
+            msg=$(tail -c 3000 /tmp/f1.log | sed 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')
+            echo "::error::$msg"
+            exit 1
+          }
       - run: cargo fuzz run fuzz_registry_yaml -- -max_total_time=120 -timeout=10
       - run: cargo fuzz run fuzz_iac_json -- -max_total_time=120 -timeout=10
