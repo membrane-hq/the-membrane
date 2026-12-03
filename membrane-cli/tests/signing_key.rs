@@ -55,7 +55,6 @@ fn file_env_and_flag_sources_parse_the_same_key() {
     let path = f.dir.join("key");
     let args = membrane_cli::signing_key::SigningKeyArgs {
         nsec_file: Some(path.clone()),
-        nsec: None,
     };
     assert_eq!(args.load_keys().unwrap().public_key().to_hex(), f.pubkey);
     let mut cmd = f.command();
@@ -64,31 +63,36 @@ fn file_env_and_flag_sources_parse_the_same_key() {
     let mut cmd = f.command();
     cmd.arg("--nsec-file").arg(&path);
     f.key_parsed(cmd);
-    let mut cmd = f.command();
-    cmd.env("NOSTR_NSEC", &f.key);
-    f.key_parsed(cmd);
-    let mut cmd = f.command();
-    cmd.arg("--nsec").arg(&f.key);
-    f.key_parsed(cmd);
 }
 
 #[test]
-fn file_wins_over_legacy_values_and_explicit_path_wins_over_env_path() {
+fn legacy_raw_sources_are_not_accepted() {
     let f = Fixture::new();
+    // A raw key in the environment is ignored entirely.
     let mut cmd = f.command();
-    cmd.env("NOSTR_NSEC_FILE", f.dir.join("key"))
-        .env("NOSTR_NSEC", "invalid-env")
-        .args(["--nsec", "invalid-flag"]);
-    f.key_parsed(cmd);
+    cmd.env("NOSTR_NSEC", &f.key);
+    let out = cmd.output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("signing key required"), "{err}");
+    assert!(!err.contains(&f.key));
+    // The raw-value flag no longer exists.
+    let mut cmd = f.command();
+    cmd.arg("--nsec").arg(&f.key);
+    let out = cmd.output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("unexpected argument"), "{err}");
+    assert!(!err.contains(&f.key));
+}
+
+#[test]
+fn explicit_path_wins_over_env_path() {
+    let f = Fixture::new();
     let mut cmd = f.command();
     cmd.env("NOSTR_NSEC_FILE", f.dir.join("missing"))
         .arg("--nsec-file")
         .arg(f.dir.join("key"));
-    f.key_parsed(cmd);
-    let mut cmd = f.command();
-    cmd.env("NOSTR_NSEC", "invalid-env")
-        .arg("--nsec")
-        .arg(&f.key);
     f.key_parsed(cmd);
 }
 
@@ -98,10 +102,7 @@ fn unusable_file_never_falls_back_and_errors_do_not_echo_values() {
     std::fs::write(f.dir.join("key"), "\n  ").unwrap();
     for path in [f.dir.join("missing"), f.dir.join("key"), f.dir.clone()] {
         let mut cmd = f.command();
-        cmd.env("NOSTR_NSEC_FILE", path)
-            .env("NOSTR_NSEC", &f.key)
-            .arg("--nsec")
-            .arg(&f.key);
+        cmd.env("NOSTR_NSEC_FILE", path);
         let out = cmd.output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success());
@@ -110,7 +111,8 @@ fn unusable_file_never_falls_back_and_errors_do_not_echo_values() {
         assert!(!err.contains("read IAC input"));
     }
     let mut cmd = f.command();
-    cmd.arg("--nsec").arg("invalid-secret-sentinel");
+    cmd.env("NOSTR_NSEC_FILE", f.dir.join("key"));
+    std::fs::write(f.dir.join("key"), "invalid-secret-sentinel").unwrap();
     let out = cmd.output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("invalid Nostr signing key"));
@@ -119,17 +121,12 @@ fn unusable_file_never_falls_back_and_errors_do_not_echo_values() {
 
 #[cfg(unix)]
 #[test]
-fn group_readable_file_is_rejected_even_with_valid_fallback() {
+fn group_readable_file_is_rejected() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     let path = f.dir.join("key");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-    let out = f
-        .command()
-        .env("NOSTR_NSEC_FILE", path)
-        .env("NOSTR_NSEC", &f.key)
-        .output()
-        .unwrap();
+    let out = f.command().env("NOSTR_NSEC_FILE", path).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("chmod 600"));
     assert!(!err.contains(&f.key));
@@ -210,6 +207,7 @@ fn every_signing_command_exposes_file_source_and_never_displays_raw_env() {
         assert!(out.status.success(), "{command:?}");
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("--nsec-file"), "{command:?}");
+        assert!(!text.contains("--nsec <"), "{command:?}");
         assert!(!text.contains(&f.key), "{command:?}");
     }
 }
@@ -221,30 +219,22 @@ fn invalid_file_key_and_empty_path_fail_closed() {
     let out = f
         .command()
         .env("NOSTR_NSEC_FILE", f.dir.join("key"))
-        .env("NOSTR_NSEC", &f.key)
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("invalid Nostr signing key"));
     assert!(!err.contains("invalid-file-secret-sentinel"));
-    let out = f
-        .command()
-        .env("NOSTR_NSEC_FILE", "")
-        .env("NOSTR_NSEC", &f.key)
-        .output()
-        .unwrap();
+    let out = f.command().env("NOSTR_NSEC_FILE", "").output().unwrap();
     assert!(!out.status.success());
 }
 
 #[test]
-fn args_debug_redacts_raw_key() {
+fn args_debug_never_contains_key_material() {
     let f = Fixture::new();
     let args = membrane_cli::signing_key::SigningKeyArgs {
-        nsec_file: None,
-        nsec: Some(membrane_gate::secret::Secret::new(&f.key)),
+        nsec_file: Some(f.dir.join("key")),
     };
     let debug = format!("{args:?}");
-    assert!(debug.contains("redacted"));
     assert!(!debug.contains(&f.key));
     assert_eq!(args.load_keys().unwrap().public_key().to_hex(), f.pubkey);
 }

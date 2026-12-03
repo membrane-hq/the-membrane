@@ -258,4 +258,4 @@ Operator IdP integration: [OIDC configuration and token exchange](docs/operator-
 
 SIEM delivery: [hardened export to Splunk, Datadog or a webhook](docs/siem-export-hardened.md).
 
-Signing keys: prefer `NOSTR_NSEC_FILE` or `--nsec-file` over raw values. See [signing-key handling](docs/signing-key.md) for source precedence and limits.
+Signing keys: file-only (`NOSTR_NSEC_FILE` or `--nsec-file`); raw values and environment variables are not accepted. See [signing-key handling](docs/signing-key.md) for the handling rules and limits.

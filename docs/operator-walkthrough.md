@@ -101,7 +101,7 @@ membrane evidence export --format jsonl --since-secs 3600 \
   --out "$PILOT_DIR/evidence.jsonl"
 kill "$GATE_PID"
 docker stop membrane-relay
-unset NOSTR_NSEC NOSTR_NSEC_FILE
+unset NOSTR_NSEC_FILE
 ```
 
 Inspect the evidence and local logs before deleting the scratch directory. A

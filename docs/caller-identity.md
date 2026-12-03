@@ -122,7 +122,7 @@ registry. Re-issue is an operator command, never an automatic one:
 membrane iac reissue --previous old-iac.json --ttl-secs 3600 --out new-iac.json
 ```
 
-- The previous IAC must verify against the operator key (`NOSTR_NSEC`). An unsigned,
+- The previous IAC must verify against the operator key (`NOSTR_NSEC_FILE`). An unsigned,
   tampered or foreign credential is refused, even if it has already expired.
 - Scope, caller binding, models, tools, channels, export restrictions and context
   bound are copied unchanged. Only `valid_until` and `parent_cp_hash` (the current

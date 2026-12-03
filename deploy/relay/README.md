@@ -44,7 +44,7 @@ Publish test (whitelisted key only):
 
 ```bash
 export MEMBRANE_RELAY_URL='wss://relay.example.com'
-export NOSTR_NSEC='nsec1...'
+export NOSTR_NSEC_FILE=/run/secrets/nostr-nsec
 cd ../.. && cargo run -- bus publish-test
 ```
 

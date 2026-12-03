@@ -115,7 +115,6 @@ fn sign(args: &[String]) -> Result<()> {
     let message = nostr::secp256k1::Message::from_digest(digest);
     let keys = SigningKeyArgs {
         nsec_file: std::env::var_os("NOSTR_NSEC_FILE").map(PathBuf::from),
-        nsec: None,
     }
     .load_keys()?;
     let sig = keys.sign_schnorr(&message);

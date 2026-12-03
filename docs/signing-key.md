@@ -16,16 +16,14 @@ agent. Caller commands need their own caller key, not the operator issuing key.
 The local walkthrough helper generates separate owner-only `operator.nsec` and
 `caller.nsec` files and accepts `NOSTR_NSEC_FILE` when signing requests.
 
-## Source precedence
+## Source
 
-1. `--nsec-file`, otherwise `NOSTR_NSEC_FILE`.
-2. Legacy `--nsec` raw value.
-3. Legacy `NOSTR_NSEC` raw value.
-
-A configured file wins even over a raw flag. An unreadable, empty, invalid, or
-insecurely permissioned file fails the command; it never falls back to a raw
-value. An empty file path is also an error. Raw flag and environment inputs
-remain supported for compatibility, but the file source is preferred.
+The file is the only source: `--nsec-file`, otherwise `NOSTR_NSEC_FILE`. Raw
+`--nsec` values and the `NOSTR_NSEC` environment variable are not accepted
+(anything in argv or the environment can leak through process listings, shell
+history and `/proc/<pid>/environ`). An unreadable, empty, invalid, or
+insecurely permissioned file fails the command. An empty file path is also an
+error.
 
 ## What this protects
 
@@ -35,10 +33,9 @@ Invalid-key errors do not echo the input. The loaded key is passed to the Nostr
 library for local signing; this is not remote signing or external-vault delivery.
 
 Limits: a file does not protect against an attacker who can read the operator's
-files or process memory. The environment fallback still leaves a copy in the
-process environment and potentially `/proc/<pid>/environ`; raw flags can appear
-in process listings and shell history. Argument parsing and the Nostr library
-can make their own copies. Zeroing the loader's text is not a guarantee that all
-key material in the process is erased. Unix permission checks do not validate
-Windows ACLs, file ownership, symlink targets, or concurrent file replacement.
-Deployments using the old environment source are not migrated automatically.
+files or process memory. Argument parsing and the Nostr library can make their
+own copies of the loaded key. Zeroing the loader's text is not a guarantee that
+all key material in the process is erased. Unix permission checks do not
+validate Windows ACLs, file ownership, symlink targets, or concurrent file
+replacement. Deployments that used the removed raw flag or environment source
+must switch to a key file; there is no automatic migration.

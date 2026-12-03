@@ -217,7 +217,7 @@ pub async fn subscribe_and_compute_bus_root(
 }
 
 pub fn keys_from_nsec(nsec: &str) -> Result<Keys> {
-    Keys::parse(nsec).context("parse NOSTR_NSEC")
+    Keys::parse(nsec).context("parse Nostr signing key")
 }
 
 #[derive(Debug, Clone)]
