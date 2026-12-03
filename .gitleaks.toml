@@ -1,0 +1,14 @@
+title = "the-membrane gitleaks config"
+
+[extend]
+useDefault = true
+
+# Synthetic, test-only keys. Path-based allowlist: fingerprints in
+# .gitleaksignore key on the introducing commit ID, so every squash merge or
+# rebase that re-attributes these fixtures re-breaks the scan. Paths do not.
+[allowlist]
+description = "synthetic test-only PEM keys (OIDC fixtures, edge test keys)"
+paths = [
+  '''^membrane-gate/tests/fixtures/.*\.pem$''',
+  '''^deploy/edge/test-keys/.*\.pem$''',
+]
