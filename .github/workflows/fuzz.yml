@@ -39,19 +39,19 @@ jobs:
       # Short smoke fuzz on every change; long runs happen out of band.
       # On failure, re-emit the tail as an annotation (logs need admin to read).
       - run: |
-          cargo fuzz run fuzz_tool_invoke_request -- -max_total_time=120 -timeout=10 > /tmp/f1.log 2>&1 || {
+          cargo fuzz run --target x86_64-unknown-linux-gnu fuzz_tool_invoke_request -- -max_total_time=120 -timeout=10 > /tmp/f1.log 2>&1 || {
             msg=$(tail -n 25 /tmp/f1.log | awk '{gsub(/%/, "%25"); gsub(/\r/, "%0D"); printf "%s%%0A", $0}')
             echo "::error::$msg"
             exit 1
           }
       - run: |
-          cargo fuzz run fuzz_registry_yaml -- -max_total_time=120 -timeout=10 > /tmp/f2.log 2>&1 || {
+          cargo fuzz run --target x86_64-unknown-linux-gnu fuzz_registry_yaml -- -max_total_time=120 -timeout=10 > /tmp/f2.log 2>&1 || {
             msg=$(tail -n 25 /tmp/f2.log | awk '{gsub(/%/, "%25"); gsub(/\r/, "%0D"); printf "%s%%0A", $0}')
             echo "::error::$msg"
             exit 1
           }
       - run: |
-          cargo fuzz run fuzz_iac_json -- -max_total_time=120 -timeout=10 > /tmp/f3.log 2>&1 || {
+          cargo fuzz run --target x86_64-unknown-linux-gnu fuzz_iac_json -- -max_total_time=120 -timeout=10 > /tmp/f3.log 2>&1 || {
             msg=$(tail -n 25 /tmp/f3.log | awk '{gsub(/%/, "%25"); gsub(/\r/, "%0D"); printf "%s%%0A", $0}')
             echo "::error::$msg"
             exit 1
