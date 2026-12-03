@@ -20,17 +20,34 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
       # Prebuilt binary: no compile, no crates.io resolve, no toolchain
       # sensitivity. (cargo install cargo-fuzz --locked flaked on CI.)
-      - uses: taiki-e/install-action@cargo-fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz@0.13.2
+      # Fail loudly if the subcommand is not actually there.
+      - run: |
+          cargo --list 2>&1 | grep -x '.*fuzz.*' || { echo "::error::cargo-fuzz not on PATH after install step"; exit 1; }
+          cargo fuzz --version
       - uses: actions/cache@v5
         with:
           path: fuzz/target
           key: fuzz-v2-${{ runner.os }}-${{ hashFiles('fuzz/Cargo.toml') }}
       # Short smoke fuzz on every change; long runs happen out of band.
+      # On failure, re-emit the tail as an annotation (logs need admin to read).
       - run: |
-          cargo fuzz run fuzz_tool_invoke_request -- -max_total_time=120 -timeout=10 2>&1 | tee /tmp/f1.log || {
+          cargo fuzz run fuzz_tool_invoke_request -- -max_total_time=120 -timeout=10 > /tmp/f1.log 2>&1 || {
             msg=$(tail -c 3000 /tmp/f1.log | sed 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')
             echo "::error::$msg"
             exit 1
           }
-      - run: cargo fuzz run fuzz_registry_yaml -- -max_total_time=120 -timeout=10
-      - run: cargo fuzz run fuzz_iac_json -- -max_total_time=120 -timeout=10
+      - run: |
+          cargo fuzz run fuzz_registry_yaml -- -max_total_time=120 -timeout=10 > /tmp/f2.log 2>&1 || {
+            msg=$(tail -c 3000 /tmp/f2.log | sed 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')
+            echo "::error::$msg"
+            exit 1
+          }
+      - run: |
+          cargo fuzz run fuzz_iac_json -- -max_total_time=120 -timeout=10 > /tmp/f3.log 2>&1 || {
+            msg=$(tail -c 3000 /tmp/f3.log | sed 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')
+            echo "::error::$msg"
+            exit 1
+          }
