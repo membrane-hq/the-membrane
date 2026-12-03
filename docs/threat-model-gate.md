@@ -1,5 +1,5 @@
 # Gate threat model
-Scope: the authorization gate in this repository (membrane gate start, the CLI, the GitHub connector, the operator dashboard and the journal). It does not replace the research threat model in whitepaper.md, which covers the cognitive-boundary specification and is not implemented here.
+Scope: the authorization gate in this repository (membrane gate start, the CLI, the GitHub connector, the operator dashboard and the journal). It does not replace the research threat model in research/whitepaper.md, which covers the cognitive-boundary specification and is not implemented here.
 Status: early-stage software, not production-proven, no external audit. Describes main at commit 1a91c24.
 ## What the gate protects
 - Tool and model calls an agent can make through the gate, and the authority behind them (operator-signed IAC, registry grants).
