@@ -33,12 +33,13 @@ services:
     environment:
       MEMBRANE_OPERATION_DIR: /state/tool-operations
       MEMBRANE_RELAY_URL: ${MEMBRANE_RELAY_URL:-ws://host.docker.internal:7778}
-      NOSTR_NSEC: ${NOSTR_NSEC:?NOSTR_NSEC required in .env}
+      NOSTR_NSEC_FILE: /run/secrets/nostr-nsec
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./channel-registry.prod.yaml:/config/registry.yaml:ro
       - ./iac.prod.json:/config/iac.json:ro
+      - ./operator.nsec:/run/secrets/nostr-nsec:ro
       - gate-state:/state
     ports:
       - "127.0.0.1:8787:8787"

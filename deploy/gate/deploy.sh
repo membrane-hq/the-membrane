@@ -8,7 +8,7 @@
 # tags are refused. --build-local rebuilds from synced source instead
 # (development only; the result is not the tested image).
 #
-# Requires NOSTR_NSEC in remote /opt/membrane/gate/.env (chmod 600).
+# Requires a mode-0600 signing-key file (operator.nsec) and .env (MEMBRANE_RELAY_URL) in /opt/membrane/gate.
 # While the ghcr.io package is private, the host also needs
 # docker login ghcr.io with a token that can read packages.
 # Usage: MEMBRANE_GATE_IMAGE=<ref> ./deploy.sh [ssh-host] [--build-local]
@@ -71,12 +71,21 @@ if [[ "$BUILD_LOCAL" = 1 ]]; then
     "$HOST:$REMOTE_DIR/build-context/"
 fi
 
+if [[ -f "$SCRIPT_DIR/operator.nsec" ]]; then
+  scp -q "$SCRIPT_DIR/operator.nsec" "$HOST:$REMOTE_DIR/operator.nsec"
+  ssh -o BatchMode=yes "$HOST" "chmod 600 '$REMOTE_DIR/operator.nsec'"
+elif ! ssh -o BatchMode=yes "$HOST" "test -f '$REMOTE_DIR/operator.nsec'"; then
+  echo "ERROR: missing $REMOTE_DIR/operator.nsec on host (mode 0600 signing-key file)"
+  echo "  doppler run --project <your-project> --config <your-config> -- bash -c 'printf \"%s\\n\" \"\$NOSTR_NSEC\" > deploy/gate/operator.nsec && chmod 600 deploy/gate/operator.nsec'"
+  exit 1
+fi
+
 if [[ -f "$SCRIPT_DIR/.env" ]]; then
   scp -q "$SCRIPT_DIR/.env" "$HOST:$REMOTE_DIR/.env"
   ssh -o BatchMode=yes "$HOST" "chmod 600 '$REMOTE_DIR/.env'"
 elif ! ssh -o BatchMode=yes "$HOST" "test -f '$REMOTE_DIR/.env'"; then
-  echo "ERROR: missing $REMOTE_DIR/.env on host (NOSTR_NSEC=...)"
-  echo "  doppler run --project <your-project> --config <your-config> -- bash -c 'printf \"NOSTR_NSEC=%s\\nMEMBRANE_RELAY_URL=wss://relay.example.com\\n\" \"\$NOSTR_NSEC\" > deploy/gate/.env'"
+  echo "ERROR: missing $REMOTE_DIR/.env on host (MEMBRANE_RELAY_URL=...)"
+  echo "  printf 'MEMBRANE_RELAY_URL=wss://relay.example.com\\n' > deploy/gate/.env"
   exit 1
 fi
 

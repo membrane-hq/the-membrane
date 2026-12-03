@@ -461,7 +461,7 @@ enum IacCommands {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Sign an IAC JSON file with NOSTR_NSEC
+    /// Sign an IAC JSON file (signing key from NOSTR_NSEC_FILE / --nsec-file)
     Sign {
         #[command(flatten)]
         nsec: SigningKeyArgs,

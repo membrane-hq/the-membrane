@@ -59,7 +59,6 @@ async fn main() -> Result<()> {
             iac.verify_signature(gate_pubkey)?;
             let keys = membrane_cli::signing_key::SigningKeyArgs {
                 nsec_file: std::env::var_os("NOSTR_NSEC_FILE").map(Into::into),
-                nsec: None,
             }.load_keys()?;
             anyhow::ensure!(iac.caller_pubkey.as_deref() == Some(keys.public_key().to_hex().as_str()), "wrong caller key");
             let route = &args[4];

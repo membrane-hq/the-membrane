@@ -9,13 +9,16 @@ IAC-gated model API proxy on `<deploy-host>` (self-hosted gate). The reference d
 
 ## Deploy
 
-1. Create local `.env` (never commit):
+1. Create the local signing-key file and `.env` (never commit either). The key
+   travels only as a mode-0600 file; it never appears in a flag or an
+   environment value:
 
 ```bash
 doppler run --project <your-project> --config <your-config> -- bash -c '
-  printf "NOSTR_NSEC=%s\nMEMBRANE_RELAY_URL=wss://relay.example.com\n" "$NOSTR_NSEC" \
-    > deploy/gate/.env
+  printf "%s\n" "$NOSTR_NSEC" > deploy/gate/operator.nsec
+  chmod 600 deploy/gate/operator.nsec
 '
+printf "MEMBRANE_RELAY_URL=wss://relay.example.com\n" > deploy/gate/.env
 ```
 
 2. Deploy the exact tested gate image. Take the digest-pinned reference

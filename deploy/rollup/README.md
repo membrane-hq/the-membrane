@@ -3,7 +3,7 @@
 Systemd timer runs `membrane rollup daily` at **00:15 UTC**:
 
 1. Export yesterday's `RollupBundle` from the attestation bus
-2. Sign with `NOSTR_NSEC`
+2. Sign with the operator key file (`NOSTR_NSEC_FILE`)
 3. Stamp via OpenTimestamps and publish `membrane.anchor.ots`
 
 ## Install
