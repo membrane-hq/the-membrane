@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Deploy Membrane attestation relay to relay-2. Idempotent.
+# Deploy Membrane attestation relay to <deploy-host>. Idempotent.
 #
-# Usage: ./deploy.sh [ssh-host]   (default: relay-2)
+# Usage: ./deploy.sh [ssh-host]   (required: your deploy host)
 set -euo pipefail
 
-HOST="${1:-relay-2}"
+HOST="${1:?usage: $(basename "$0") <ssh-host>}"
 REMOTE_DIR="/opt/membrane/relay"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -31,4 +31,4 @@ ssh -o BatchMode=yes "$HOST" "
 
 echo "==> Done. Membrane relay listening on ${HOST}:7778"
 echo "    Tailnet: ws://${HOST}:7778"
-echo "    Public:  wss://membrane-relay.dojopop.live (after tunnel + DNS)"
+echo "    Public:  wss://relay.example.com (after tunnel + DNS)"

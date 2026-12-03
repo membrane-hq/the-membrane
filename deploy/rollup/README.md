@@ -1,4 +1,4 @@
-# Daily OTS rollup (relay-2)
+# Daily OTS rollup (<deploy-host>)
 
 Systemd timer runs `membrane rollup daily` at **00:15 UTC**:
 
@@ -20,8 +20,8 @@ chmod +x deploy/rollup/install.sh
 ## Manual run
 
 ```bash
-ssh relay-2 'systemctl start membrane-rollup.service'
-ssh relay-2 'journalctl -u membrane-rollup.service -n 30 --no-pager'
+ssh <deploy-host> 'systemctl start membrane-rollup.service'
+ssh <deploy-host> 'journalctl -u membrane-rollup.service -n 30 --no-pager'
 ```
 
 Artifacts land in `/var/lib/membrane/rollup/rollup-YYYY-MM-DD.*`

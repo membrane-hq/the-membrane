@@ -1,11 +1,11 @@
-# Membrane GRASP backup (relay-2)
+# Membrane GRASP backup (<deploy-host>)
 
 Self-hosted [GRASP](https://ngit.dev/grasp/) instance for **the-membrane** git backup on gitworkshop.dev / Nostr.
 
 | | |
 |---|---|
-| Tailnet | `ws://relay-2:7334` · `http://relay-2:7334` |
-| Public | `wss://membrane-grasp.dojopop.live` (after tunnel + DNS) |
+| Tailnet | `ws://<deploy-host>:7334` · `http://<deploy-host>:7334` |
+| Public | `wss://grasp.example.com` (after tunnel + DNS) |
 | Remote path | `/opt/membrane/grasp` |
 | Deploy | `./deploy/grasp/deploy.sh` |
 
@@ -22,11 +22,11 @@ Self-hosted [GRASP](https://ngit.dev/grasp/) instance for **the-membrane** git b
 ## Deploy grasp server
 
 ```bash
-doppler run --project dojopop --config prd_zorie -- bash -c '
+doppler run --project <your-project> --config <your-config> -- bash -c '
   printf "NGIT_RELAY_OWNER_NSEC=%s\n" "$NGIT_NSEC" > deploy/grasp/.env
   cat deploy/grasp/env.example >> deploy/grasp/.env
 '
-./deploy/grasp/deploy.sh relay-2
+./deploy/grasp/deploy.sh <deploy-host>
 ./deploy/grasp/update-tunnel-ingress.sh   # public HTTPS/WSS via Cloudflare
 ```
 
@@ -42,10 +42,10 @@ One-time init (already done for this repo):
 cd /path/to/the-membrane
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 
-doppler run --project dojopop --config prd_zorie -- bash -c '
+doppler run --project <your-project> --config <your-config> -- bash -c '
   ngit -n "$NGIT_NSEC" init \
     --identifier the-membrane \
-    --grasp-server membrane-grasp.dojopop.live \
+    --grasp-server grasp.example.com \
     --grasp-server gitworkshop.dev
   git remote rename origin grasp 2>/dev/null || true
   git remote add github https://github.com/membrane-hq/the-membrane.git 2>/dev/null || true
@@ -60,7 +60,7 @@ Repository identifier: **`the-membrane`** (not `docs/whitepaper` — that path i
 
 | Server | Role |
 |--------|------|
-| `membrane-grasp.dojopop.live` | Self-hosted (relay-2) |
+| `grasp.example.com` | Self-hosted (<deploy-host>) |
 | `relay.ngit.dev` | Public ngit-grasp |
 | `gitnostr.com` | Public ngit-grasp |
 | `gitworkshop.dev` | Listed for gitworkshop ecosystem / discovery (web UI; git data served by the other instances) |
@@ -70,10 +70,10 @@ Repository identifier: **`the-membrane`** (not `docs/whitepaper` — that path i
 Update grasp list (always wrap in `bash -c` so Doppler injects `NGIT_NSEC`):
 
 ```bash
-doppler run --project dojopop --config prd_zorie -- bash -c '
+doppler run --project <your-project> --config <your-config> -- bash -c '
   export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
   ngit -n "$NGIT_NSEC" -d -f repo edit --clean \
-    -g membrane-grasp.dojopop.live \
+    -g grasp.example.com \
     -g gitworkshop.dev \
     -g relay.ngit.dev \
     -g gitnostr.com \
@@ -87,7 +87,7 @@ doppler run --project dojopop --config prd_zorie -- bash -c '
 **Push backup** (after commits on `main`):
 
 ```bash
-doppler run --project dojopop --config prd_zorie -- bash -c '
+doppler run --project <your-project> --config <your-config> -- bash -c '
   export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
   ngit -n "$NGIT_NSEC" account login --defaults
   git push origin main
@@ -97,25 +97,25 @@ doppler run --project dojopop --config prd_zorie -- bash -c '
 
 If sync fails on a stale branch in nostr state (e.g. `cursor/...`), sync only `main` as above or delete orphan `refs/remotes/origin/*` first.
 
-If public DNS for `membrane-grasp.dojopop.live` fails locally, push from relay-2 instead:
+If public DNS for `grasp.example.com` fails locally, push from <deploy-host> instead:
 
 ```bash
-rsync -az --delete -e ssh ./ relay-2:/opt/membrane/grasp/repo-worktree/
-ssh relay-2 'eval "$(grep ^NGIT_RELAY_OWNER_NSEC= /opt/membrane/grasp/.env)"; ...'  # see push block above
+rsync -az --delete -e ssh ./ <deploy-host>:/opt/membrane/grasp/repo-worktree/
+ssh <deploy-host> 'eval "$(grep ^NGIT_RELAY_OWNER_NSEC= /opt/membrane/grasp/.env)"; ...'  # see push block above
 ```
 
 ## Clone
 
 | Method | URL |
 |--------|-----|
-| Nostr | `nostr://npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/membrane-grasp.dojopop.live/the-membrane` |
-| HTTPS (public) | `https://membrane-grasp.dojopop.live/npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/the-membrane.git` |
-| HTTP (tailnet) | `http://relay-2:7334/npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/the-membrane.git` |
-| gitworkshop | [gitworkshop.dev/.../the-membrane](https://gitworkshop.dev/npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/membrane-grasp.dojopop.live/the-membrane) |
+| Nostr | `nostr://npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/grasp.example.com/the-membrane` |
+| HTTPS (public) | `https://grasp.example.com/npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/the-membrane.git` |
+| HTTP (tailnet) | `http://<deploy-host>:7334/npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/the-membrane.git` |
+| gitworkshop | [gitworkshop.dev/.../the-membrane](https://gitworkshop.dev/npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/grasp.example.com/the-membrane) |
 
 ```bash
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-git clone nostr://npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/membrane-grasp.dojopop.live/the-membrane
+git clone nostr://npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/grasp.example.com/the-membrane
 ```
 
 ## Local ngit identity
@@ -124,7 +124,7 @@ Use the **ngit.dev account** key only for `ngit` / Grasp — not for membrane ga
 
 ```bash
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-doppler run --project dojopop --config prd_zorie -- bash -c '
+doppler run --project <your-project> --config <your-config> -- bash -c '
   ngit -n "$NGIT_NSEC" account login --defaults
 '
 ```
@@ -135,7 +135,7 @@ doppler run --project dojopop --config prd_zorie -- bash -c '
 
 ```bash
 NPUB=npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9
-for host in membrane-grasp.dojopop.live relay.ngit.dev gitnostr.com; do
+for host in grasp.example.com relay.ngit.dev gitnostr.com; do
   echo -n "$host: "
   git ls-remote "https://${host}/${NPUB}/the-membrane.git" HEAD
 done
@@ -143,19 +143,19 @@ done
 
 | Mirror | git HTTPS | gitworkshop web |
 |--------|-----------|-----------------|
-| Self-hosted | `https://membrane-grasp.dojopop.live/.../the-membrane.git` | [membrane-grasp path](https://gitworkshop.dev/npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/membrane-grasp.dojopop.live/the-membrane) |
+| Self-hosted | `https://grasp.example.com/.../the-membrane.git` | [membrane-grasp path](https://gitworkshop.dev/npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/grasp.example.com/the-membrane) |
 | relay.ngit.dev | `https://relay.ngit.dev/.../the-membrane.git` | [relay.ngit.dev path](https://gitworkshop.dev/npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/relay.ngit.dev/the-membrane) |
 | gitnostr.com | `https://gitnostr.com/.../the-membrane.git` | [gitnostr.com path](https://gitworkshop.dev/npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/gitnostr.com/the-membrane) |
 
 **gitworkshop canonical URL** (browse any listed grasp server):
 
-https://gitworkshop.dev/npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/membrane-grasp.dojopop.live/the-membrane
+https://gitworkshop.dev/npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/grasp.example.com/the-membrane
 
 ```bash
-# Prefer public HTTPS; tailnet HTTP uses the relay-2 host alias when reachable:
-curl -s -H 'Accept: application/nostr+json' https://membrane-grasp.dojopop.live/ | python3 -m json.tool
-# or: curl -s -H 'Accept: application/nostr+json' http://relay-2:7334/ | python3 -m json.tool
-git clone http://relay-2:7334/npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/the-membrane.git /tmp/membrane-test
+# Prefer public HTTPS; tailnet HTTP uses the <deploy-host> host alias when reachable:
+curl -s -H 'Accept: application/nostr+json' https://grasp.example.com/ | python3 -m json.tool
+# or: curl -s -H 'Accept: application/nostr+json' http://<deploy-host>:7334/ | python3 -m json.tool
+git clone http://<deploy-host>:7334/npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/the-membrane.git /tmp/membrane-test
 ```
 
 ## Troubleshooting
@@ -163,5 +163,5 @@ git clone http://relay-2:7334/npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g89
 - **State / push mismatch** (`refs/heads/main would be at fe2a32f7 but state declares ce297ee6`): delete `refs/remotes/origin/*` then `ngit repo edit --clean` and push again.
 - **Authentication required**: run `ngit -n "$NGIT_NSEC" account login --defaults` before `git push`.
 - **Stale co-maintainer announcement**: an early init under the membrane `NOSTR_NSEC` operator (`npub1k0v9gn...`) may still pool into grasp/relay lists. Only use `NGIT_NSEC` (`npub1ddyhkk...`) for `ngit` commands.
-- **`relay-2:7334` times out from Mac**: `relay-2` is an SSH alias (`~/.ssh/config`), not public DNS. Prefer public `https://membrane-grasp.dojopop.live`, or ensure the deployed host is reachable on the private network before using `http://relay-2:7334` / `ws://relay-2:7334`.
-- **Mac DNS**: if `membrane-grasp.dojopop.live` does not resolve, fix local DNS / hosts for the public hostname, or push over the private network to `relay-2`.
+- **`<deploy-host>:7334` times out from Mac**: `<deploy-host>` is an SSH alias (`~/.ssh/config`), not public DNS. Prefer public `https://grasp.example.com`, or ensure the deployed host is reachable on the private network before using `http://<deploy-host>:7334` / `ws://<deploy-host>:7334`.
+- **Mac DNS**: if `grasp.example.com` does not resolve, fix local DNS / hosts for the public hostname, or push over the private network to `<deploy-host>`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Add membrane-relay.dojopop.live → localhost:7778 to the dojopop-relay Cloudflare Tunnel.
+# Add relay.example.com → localhost:7778 to your Cloudflare Tunnel.
 # Preserves existing ingress rules (GET → merge → PUT).
 #
 # Requires CLOUDFLARE_DNS_TOKEN (or CLOUDFLARE_API_TOKEN).
@@ -7,10 +7,10 @@
 set -euo pipefail
 
 TOKEN="${CLOUDFLARE_DNS_TOKEN:-${CLOUDFLARE_API_TOKEN:-}}"
-TUNNEL_ID="${DOJOPOP_TUNNEL_ID:-543b3cee-e3dd-422f-a619-7a34236a0ba0}"
-ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:-dfc6e38d5b254f0f8ffac8a0e554112a}"
-DOJOPOP_ZONE_ID="${DOJOPOP_ZONE_ID:-cf2b671698354bbaafb5c606945dbb2c}"
-MEMBRANE_HOST="${MEMBRANE_RELAY_HOST:-membrane-relay.dojopop.live}"
+TUNNEL_ID="${CLOUDFLARE_TUNNEL_ID:?set CLOUDFLARE_TUNNEL_ID}"
+ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:?set CLOUDFLARE_ACCOUNT_ID}"
+ZONE_ID="${CLOUDFLARE_ZONE_ID:?set CLOUDFLARE_ZONE_ID}"
+MEMBRANE_HOST="${MEMBRANE_RELAY_HOST:-relay.example.com}"
 MEMBRANE_PORT="${MEMBRANE_RELAY_PORT:-7778}"
 
 if [[ -z "$TOKEN" ]]; then
@@ -58,8 +58,8 @@ fi
 echo "==> Tunnel ingress updated."
 
 TARGET="${TUNNEL_ID}.cfargotunnel.com"
-echo "==> DNS CNAME membrane-relay (zone ${DOJOPOP_ZONE_ID})..."
-DNS_RESP=$(curl -sS -X POST "https://api.cloudflare.com/client/v4/zones/${DOJOPOP_ZONE_ID}/dns_records" \
+echo "==> DNS CNAME membrane-relay (zone ${ZONE_ID})..."
+DNS_RESP=$(curl -sS -X POST "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d "{\"type\":\"CNAME\",\"name\":\"membrane-relay\",\"content\":\"${TARGET}\",\"proxied\":true}")

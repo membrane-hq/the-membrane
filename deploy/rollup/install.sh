@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Install Membrane daily rollup timer on relay-2.
+# Install Membrane daily rollup timer on <deploy-host>.
 #
 # Prerequisite: Docker on the target host; builds a separate ots-enabled binary.
 # Usage: ./install.sh [ssh-host]
 set -euo pipefail
 
-HOST="${1:-relay-2}"
+HOST="${1:?usage: $(basename "$0") <ssh-host>}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REMOTE_DIR="/opt/membrane/rollup"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"

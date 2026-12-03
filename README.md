@@ -169,8 +169,8 @@ fail-open live webhook shipper (retries, optional dead-letter). See
 **Tailnet example:**
 
 ```bash
-membrane chat --gate-url http://relay-2:8787 \
-  --relay-url ws://relay-2:7778 \
+membrane chat --gate-url http://<deploy-host>:8787 \
+  --relay-url ws://<deploy-host>:7778 \
   --model qwen2.5-0.5b-instruct
 ```
 
@@ -192,8 +192,8 @@ Self-hosted [ngit-grasp](https://ngit.dev/grasp/) mirrors this repo to Nostr git
 
 | | |
 |---|---|
-| Public | `https://membrane-grasp.dojopop.live` |
-| Clone | `nostr://npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/membrane-grasp.dojopop.live/the-membrane` |
+| Public | `https://grasp.example.com` |
+| Clone | `nostr://npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9/grasp.example.com/the-membrane` |
 | Deploy / push | [`deploy/grasp/README.md`](deploy/grasp/README.md) |
 
 GitHub is day-to-day; Grasp is the decentralized backup remote.
@@ -214,12 +214,12 @@ Protocol foundations, attestation bus details, BCI channel research and the zk r
 
 | | |
 |---|---|
-| Public | `wss://membrane-relay.dojopop.live` (after tunnel DNS - see `deploy/relay/`) |
+| Public | `wss://relay.example.com` (after tunnel DNS - see `deploy/relay/`) |
 | Kinds | 31990, 31991 only |
 | Deploy | `./deploy/relay/deploy.sh` |
 
 ```bash
-export MEMBRANE_RELAY_URL='wss://membrane-relay.dojopop.live'
+export MEMBRANE_RELAY_URL='wss://relay.example.com'
 ```
 
 | MembraneEvent.type | Nostr kind | tag `k` |
@@ -229,7 +229,7 @@ export MEMBRANE_RELAY_URL='wss://membrane-relay.dojopop.live'
 
 Common tags: `p` (subject pubkey), `e` (prior event id). Content is canonical `MembraneEvent` JSON (metadata only).
 
-Do **not** use `relay.dojopop.live` for Membrane attestation - it allowlists DojoPop kinds only. Use the dedicated bus above.
+Do **not** point Membrane attestation at a general-purpose relay that allowlists other event kinds. Use the dedicated bus above.
 
 ## Status
 
