@@ -1,4 +1,4 @@
-# Production gate on relay-2 — local model backend in docker network
+# Example production gate — local model backend in docker network
 permitted_channels:
   - local-llm
 

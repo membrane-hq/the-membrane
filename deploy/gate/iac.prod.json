@@ -1,6 +1,6 @@
 {
   "version": "0.9.14",
-  "scope_id": "relay-2-gate-001",
+  "scope_id": "example-gate-001",
   "permitted_channels": [
     "local-llm"
   ],

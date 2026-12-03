@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy Membrane gate + llama.cpp on relay-2. Idempotent.
+# Deploy Membrane gate + llama.cpp on <deploy-host>. Idempotent.
 #
 # Default: run the exact tested gate image. Set MEMBRANE_GATE_IMAGE to the
 # digest-pinned reference from a signed pilot run manifest
@@ -14,7 +14,7 @@
 # Usage: MEMBRANE_GATE_IMAGE=<ref> ./deploy.sh [ssh-host] [--build-local]
 set -euo pipefail
 
-HOST="relay-2"
+HOST=""
 BUILD_LOCAL=0
 for arg in "$@"; do
   case "$arg" in
@@ -22,6 +22,10 @@ for arg in "$@"; do
     *) HOST="$arg" ;;
   esac
 done
+if [[ -z "$HOST" ]]; then
+  echo "ERROR: ssh host required. Usage: MEMBRANE_GATE_IMAGE=<ref> ./deploy.sh <ssh-host> [--build-local]"
+  exit 1
+fi
 REMOTE_DIR="${MEMBRANE_REMOTE_DIR:-/opt/membrane/gate}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -72,7 +76,7 @@ if [[ -f "$SCRIPT_DIR/.env" ]]; then
   ssh -o BatchMode=yes "$HOST" "chmod 600 '$REMOTE_DIR/.env'"
 elif ! ssh -o BatchMode=yes "$HOST" "test -f '$REMOTE_DIR/.env'"; then
   echo "ERROR: missing $REMOTE_DIR/.env on host (NOSTR_NSEC=...)"
-  echo "  doppler run --project dojopop --config prd_zorie -- bash -c 'printf \"NOSTR_NSEC=%s\\nMEMBRANE_RELAY_URL=wss://membrane-relay.dojopop.live\\n\" \"\$NOSTR_NSEC\" > deploy/gate/.env'"
+  echo "  doppler run --project <your-project> --config <your-config> -- bash -c 'printf \"NOSTR_NSEC=%s\\nMEMBRANE_RELAY_URL=wss://relay.example.com\\n\" \"\$NOSTR_NSEC\" > deploy/gate/.env'"
   exit 1
 fi
 

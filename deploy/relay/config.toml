@@ -1,14 +1,14 @@
 # Membrane attestation bus — nostr-rs-relay configuration
-# Deployed on relay-2, host port 7778.
-# Public: wss://membrane-relay.dojopop.live (Cloudflare Tunnel dojopop-relay)
-# Tailnet: ws://relay-2:7778
+# Deployed on <deploy-host>, host port 7778.
+# Public: wss://relay.example.com (your Cloudflare Tunnel)
+# Tailnet: ws://<deploy-host>:7778
 
 [info]
-relay_url = "wss://membrane-relay.dojopop.live"
+relay_url = "wss://relay.example.com"
 name = "The Membrane Attestation Bus"
 description = "Self-hosted attestation bus for The Membrane (kinds 31990/31991 only)."
 pubkey = "b3d8544ddd5896f75ef66c210f5c0d6ded9f7925163ebcbc89e678bdc1e48c6a"
-contact = "mailto:admin@dojopop.live"
+contact = "mailto:admin@example.com"
 
 [database]
 engine = "sqlite"

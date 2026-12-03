@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Deploy Membrane GRASP (ngit-grasp) on relay-2. Idempotent.
+# Deploy Membrane GRASP (ngit-grasp) on <deploy-host>. Idempotent.
 #
 # Requires deploy/grasp/.env on host with NGIT_RELAY_OWNER_NSEC (chmod 600).
 # Usage: ./deploy.sh [ssh-host]
 set -euo pipefail
 
-HOST="${1:-relay-2}"
+HOST="${1:?usage: $(basename "$0") <ssh-host>}"
 REMOTE_DIR="/opt/membrane/grasp"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -24,7 +24,7 @@ if [[ -f "$SCRIPT_DIR/.env" ]]; then
   ssh -o BatchMode=yes "$HOST" "chmod 600 '$REMOTE_DIR/.env'"
 elif ! ssh -o BatchMode=yes "$HOST" "test -f '$REMOTE_DIR/.env'"; then
   echo "ERROR: missing $REMOTE_DIR/.env (NGIT_RELAY_OWNER_NSEC required)"
-  echo "  doppler run --project dojopop --config prd_zorie -- bash -c '"
+  echo "  doppler run --project <your-project> --config <your-config> -- bash -c '"
   echo "    printf \"NGIT_RELAY_OWNER_NSEC=%s\\n\" \"\$NGIT_NSEC\" > deploy/grasp/.env"
   echo "    cat deploy/grasp/env.example >> deploy/grasp/.env"
   echo "  '"
@@ -52,4 +52,4 @@ REMOTE
 
 echo "==> Done."
 echo "    Tailnet:  ws://${HOST}:7334  |  git http://${HOST}:7334"
-echo "    Public:   wss://membrane-grasp.dojopop.live (after tunnel + DNS)"
+echo "    Public:   wss://grasp.example.com (after tunnel + DNS)"
