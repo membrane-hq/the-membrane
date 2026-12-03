@@ -914,4 +914,211 @@ mod tests {
         drop(j);
         fs::remove_dir_all(path).unwrap();
     }
+    fn op_request(id: &str) -> ToolInvokeRequest {
+        serde_json::from_value(serde_json::json!({"tool":"github.comment","model":"demo","owner":"acme","repo":"pilot","issue_number":1,"body":"x","operation_id":id})).unwrap()
+    }
+
+    /// Power loss at any byte of the final frame blocks recovery; trimming
+    /// back to the last complete frame restores it, and the next append
+    /// continues the chain at the right sequence.
+    #[test]
+    fn torn_tail_at_every_offset_blocks_until_trimmed_to_a_frame_boundary() {
+        let path = directory();
+        let j = OperationJournal::new(path.clone());
+        for n in 0..3i64 {
+            j.append(Record::Sever {
+                scope: format!("scope-{n}"),
+                reason: "test".into(),
+                at: n,
+            })
+            .unwrap();
+        }
+        drop(j);
+        let file = path.join("journal.jsonl");
+        let good = fs::read(&file).unwrap();
+        let newlines: Vec<usize> = good
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b == b'\n')
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(newlines.len(), 3);
+        let keep = newlines[1] + 1; // the first two frames, intact
+        let last_frame = &good[keep..];
+        for cut in 1..last_frame.len() - 1 {
+            let mut torn = good[..keep].to_vec();
+            torn.extend_from_slice(&last_frame[..cut]);
+            fs::write(&file, &torn).unwrap();
+            let j = OperationJournal::new(path.clone());
+            assert!(j.records().is_err(), "cut {cut} must block recovery");
+            assert!(j
+                .append(Record::Sever {
+                    scope: "s".into(),
+                    reason: "r".into(),
+                    at: 0,
+                })
+                .is_err());
+            drop(j);
+        }
+        // Trim back to the frame boundary: recovery works and appends
+        // continue the chain instead of forking it.
+        fs::write(&file, &good[..keep]).unwrap();
+        let j = OperationJournal::new(path.clone());
+        assert_eq!(j.records().unwrap().len(), 2);
+        j.append(Record::Sever {
+            scope: "scope-2".into(),
+            reason: "test".into(),
+            at: 2,
+        })
+        .unwrap();
+        assert_eq!(j.records().unwrap().len(), 3);
+        drop(j);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// A garbage line blocks recovery; a whole final frame lost to a partial
+    /// flush (a clean boundary) leaves a valid, shorter chain.
+    #[test]
+    fn garbage_tail_blocks_and_lost_final_frame_shortens_cleanly() {
+        let path = directory();
+        let j = OperationJournal::new(path.clone());
+        for n in 0..2i64 {
+            j.append(Record::Sever {
+                scope: format!("scope-{n}"),
+                reason: "test".into(),
+                at: n,
+            })
+            .unwrap();
+        }
+        drop(j);
+        let file = path.join("journal.jsonl");
+        let good = fs::read(&file).unwrap();
+        let boundary = good.iter().position(|b| *b == b'\n').unwrap() + 1;
+
+        let mut garbage = good.clone();
+        garbage.extend_from_slice(b"{not json\n");
+        fs::write(&file, &garbage).unwrap();
+        let j = OperationJournal::new(path.clone());
+        assert!(j.records().is_err());
+        assert!(j.reserve("caller", &op_request("op-g")).is_err());
+        drop(j);
+
+        fs::write(&file, &good[..boundary]).unwrap();
+        let j = OperationJournal::new(path.clone());
+        assert_eq!(j.records().unwrap().len(), 1);
+        drop(j);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// The journal directory cannot be created (a file sits where a directory
+    /// must be): every operation fails closed instead of proceeding without a
+    /// durable record.
+    #[test]
+    fn journal_dir_blocked_by_a_file_fails_closed() {
+        let path = directory();
+        fs::create_dir_all(&path).unwrap();
+        let blocker = path.join("occupied");
+        fs::write(&blocker, b"x").unwrap();
+        let j = OperationJournal::new(blocker.join("journal"));
+        assert!(j.records().is_err());
+        assert!(j.reserve("caller", &op_request("op-1")).is_err());
+        drop(j);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Worker entry for `multiprocess_lock_and_replay`: does nothing unless
+    /// the parent spawned this test binary with the journal env set.
+    #[test]
+    fn journal_child_worker() {
+        let Ok(dir) = std::env::var("MEMBRANE_JOURNAL_CHILD_DIR") else {
+            return;
+        };
+        let mode = std::env::var("MEMBRANE_JOURNAL_CHILD_MODE").unwrap();
+        let j = OperationJournal::new(PathBuf::from(dir));
+        match mode.as_str() {
+            "append" => {
+                let tag = std::env::var("MEMBRANE_JOURNAL_CHILD_TAG").unwrap();
+                for i in 0..20i64 {
+                    j.append(Record::Sever {
+                        scope: format!("{tag}-{i}"),
+                        reason: "stress".into(),
+                        at: i,
+                    })
+                    .unwrap();
+                }
+            }
+            // Success means the replayed reservation was REFUSED.
+            "replay" => std::process::exit(
+                if j.reserve("caller-mp", &op_request("op-shared")).is_ok() {
+                    1
+                } else {
+                    0
+                },
+            ),
+            _ => std::process::exit(2),
+        }
+    }
+
+    /// Six processes race the same journal: exactly one holds the instance
+    /// lock and writes; the rest fail closed. After the holder exits the lock
+    /// is free, the chain is intact and single-origin, and a later process
+    /// cannot replay a consumed reservation.
+    #[test]
+    fn multiprocess_lock_and_replay() {
+        if std::env::var_os("MEMBRANE_JOURNAL_CHILD_DIR").is_some() {
+            return;
+        }
+        let dir = directory();
+        let exe = std::env::current_exe().unwrap();
+        let spawn = |mode: &str, tag: &str| {
+            std::process::Command::new(&exe)
+                .args(["journal_child_worker", "--test-threads=1"])
+                .env("MEMBRANE_JOURNAL_CHILD_DIR", &dir)
+                .env("MEMBRANE_JOURNAL_CHILD_TAG", tag)
+                .env("MEMBRANE_JOURNAL_CHILD_MODE", mode)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let mut children: Vec<_> = (0..6)
+            .map(|n| spawn("append", &format!("child{n}")))
+            .collect();
+        let mut ok = 0;
+        for child in &mut children {
+            if child.wait().unwrap().success() {
+                ok += 1;
+            }
+        }
+        assert_eq!(ok, 1, "exactly one process may hold the instance lock");
+
+        // The holder exited and released the lock: the chain is intact,
+        // carries exactly the winner's 20 records, and accepts new writes.
+        let winner_records = {
+            let j = OperationJournal::new(dir.clone());
+            j.append(Record::Sever {
+                scope: "parent".into(),
+                reason: "handover".into(),
+                at: 99,
+            })
+            .unwrap();
+            let records = j.records().unwrap();
+            assert_eq!(records.len(), 21);
+            j.reserve("caller-mp", &op_request("op-shared")).unwrap();
+            records
+        };
+        let scopes: std::collections::BTreeSet<String> = winner_records[..20]
+            .iter()
+            .map(|r| match r {
+                Record::Sever { scope, .. } => scope.rsplit_once('-').unwrap().0.to_string(),
+                _ => panic!("unexpected record kind"),
+            })
+            .collect();
+        assert_eq!(scopes.len(), 1, "records from more than one process");
+
+        // Replay across processes: the consumed reservation is refused.
+        let status = spawn("replay", "replay").wait().unwrap();
+        assert!(status.success(), "replayed reservation must be refused");
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Build the-membrane-complete.md and PDF from whitepaper + appendix.
+# Build the-membrane-complete.md and PDF from whitepaper + appendix (research/).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DOCS="$ROOT/docs"
+DOCS="$ROOT/research"
 OUT_MD="$DOCS/the-membrane-complete.md"
 OUT_PDF="$DOCS/the-membrane-complete.pdf"
 

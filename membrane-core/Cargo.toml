@@ -9,13 +9,13 @@ authors.workspace = true
 
 [features]
 default = []
-ots = []
+ots = ["dep:base64", "dep:chrono"]
 
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-base64.workspace = true
-chrono.workspace = true
+base64 = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
 hex.workspace = true
 ml-dsa.workspace = true
 nostr.workspace = true
