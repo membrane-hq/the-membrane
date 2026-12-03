@@ -15,6 +15,9 @@ jobs:
       # rust-toolchain.toml pins the repo default; the env var beats the
       # toolchain file in rustup's precedence, so cargo-fuzz gets nightly.
       RUSTUP_TOOLCHAIN: nightly-2026-12-02
+      # Runner-network hardening for crates.io downloads.
+      CARGO_NET_RETRY: "10"
+      CARGO_HTTP_MULTIPLEXING: "false"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
@@ -37,19 +40,19 @@ jobs:
       # On failure, re-emit the tail as an annotation (logs need admin to read).
       - run: |
           cargo fuzz run fuzz_tool_invoke_request -- -max_total_time=120 -timeout=10 > /tmp/f1.log 2>&1 || {
-            msg=$(tail -c 3000 /tmp/f1.log | awk '{gsub(/%/, "%25"); gsub(/\r/, "%0D"); printf "%s%%0A", $0}')
+            msg=$(tail -n 25 /tmp/f1.log | awk '{gsub(/%/, "%25"); gsub(/\r/, "%0D"); printf "%s%%0A", $0}')
             echo "::error::$msg"
             exit 1
           }
       - run: |
           cargo fuzz run fuzz_registry_yaml -- -max_total_time=120 -timeout=10 > /tmp/f2.log 2>&1 || {
-            msg=$(tail -c 3000 /tmp/f2.log | awk '{gsub(/%/, "%25"); gsub(/\r/, "%0D"); printf "%s%%0A", $0}')
+            msg=$(tail -n 25 /tmp/f2.log | awk '{gsub(/%/, "%25"); gsub(/\r/, "%0D"); printf "%s%%0A", $0}')
             echo "::error::$msg"
             exit 1
           }
       - run: |
           cargo fuzz run fuzz_iac_json -- -max_total_time=120 -timeout=10 > /tmp/f3.log 2>&1 || {
-            msg=$(tail -c 3000 /tmp/f3.log | awk '{gsub(/%/, "%25"); gsub(/\r/, "%0D"); printf "%s%%0A", $0}')
+            msg=$(tail -n 25 /tmp/f3.log | awk '{gsub(/%/, "%25"); gsub(/\r/, "%0D"); printf "%s%%0A", $0}')
             echo "::error::$msg"
             exit 1
           }
