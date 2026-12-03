@@ -4098,4 +4098,282 @@ mod tool_invoke_policy_tests {
         assert_eq!(state.session_chain.lock().await.last_cp_hash, before);
         assert_eq!(state.operations.unresolved().unwrap()[0].state, "uncertain");
     }
+    /// Deploy-boundary end-to-end: a `deploy.apply` call is held for operator
+    /// approval, the resumed call passes the pre-dispatch recheck and the real
+    /// HTTP executor installs the staged artifact on a live target fixture.
+    mod deploy_boundary {
+        use super::*;
+        use crate::approval::{ApprovalPolicy, ApprovalStore};
+        use crate::deploy::{
+            ArtifactStore, DeployConnector, DeployRequest, HttpPolicyExecutor, TargetEndpoints,
+            DEPLOY_SCHEMA_VERSION, TOOL_DEPLOY_APPLY,
+        };
+
+        const TARGET: &str = "proof-1";
+
+        struct DeployRig {
+            state: GateServerState,
+            store: ArtifactStore,
+            store_dir: std::path::PathBuf,
+            target_base: String,
+            server: tokio::task::JoinHandle<()>,
+            client: reqwest::Client,
+        }
+
+        impl Drop for DeployRig {
+            fn drop(&mut self) {
+                self.server.abort();
+                let _ = std::fs::remove_dir_all(&self.store_dir);
+            }
+        }
+
+        /// Gate wired like production: a caller whose grant covers no tools,
+        /// `deploy.apply` holdable, the target in both deploy allowlists, the
+        /// real HTTP executor against a live proof-target fixture.
+        async fn rig() -> DeployRig {
+            let (target_base, server) = membrane_proof_target::spawn_ephemeral(None).await.unwrap();
+            let (inventory, endpoints) =
+                TargetEndpoints::parse(&format!("{TARGET}={target_base}")).unwrap();
+            let store_dir = std::env::temp_dir().join(Keys::generate().public_key().to_hex());
+            let store = ArtifactStore::open(&store_dir).unwrap();
+            let (mut state, _) = test_state(vec![], vec![]);
+            let mut registry = state.gate.registry().clone();
+            registry.deploy_target_allowlist = vec![TARGET.into()];
+            registry.approval = Some(ApprovalPolicy {
+                holdable_tools: vec![TOOL_DEPLOY_APPLY.into()],
+                ttl_secs: 600,
+            });
+            for grant in registry.identities.values_mut() {
+                grant.deploy_target_allowlist = vec![TARGET.into()];
+            }
+            state.gate = Arc::new(Gate::new(
+                registry,
+                BusPublisher::new(BusPublisherConfig {
+                    relay_url: "memory://deploy-boundary".into(),
+                    keys: state.gate.publisher().keys().clone(),
+                }),
+            ));
+            state.approvals = Some(Arc::new(ApprovalStore::in_memory()));
+            state.deploy = Some(Arc::new(DeployConnector::new(
+                inventory,
+                ArtifactStore::open(&store_dir).unwrap(),
+                Arc::new(HttpPolicyExecutor::new(endpoints).unwrap()),
+            )));
+            DeployRig {
+                state,
+                store,
+                store_dir,
+                target_base,
+                server,
+                client: reqwest::Client::new(),
+            }
+        }
+
+        async fn target_state(rig: &DeployRig) -> serde_json::Value {
+            rig.client
+                .get(format!("{}/state", rig.target_base))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        }
+
+        fn apply_request(digest: &str, prior: &str, operation_id: &str) -> DeployRequest {
+            DeployRequest {
+                schema_version: DEPLOY_SCHEMA_VERSION,
+                tool: TOOL_DEPLOY_APPLY.into(),
+                operation_id: operation_id.into(),
+                model: "demo".into(),
+                artifact_sha256: digest.into(),
+                targets: vec![TARGET.into()],
+                expected_prior_state_sha256: prior.into(),
+                test_report_sha256: "f".repeat(64),
+            }
+        }
+
+        async fn send(
+            state: &GateServerState,
+            req: &DeployRequest,
+        ) -> (StatusCode, serde_json::Value) {
+            let proof = membrane_core::caller::CallerProof::sign(
+                state.gate.publisher().keys(),
+                &state.gate.caller_audience(),
+                "/v1/deploy/invoke",
+                req,
+                state.default_iac.as_ref().unwrap(),
+                now_secs(),
+                Keys::generate().public_key().to_hex(),
+            )
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-membrane-caller-proof",
+                serde_json::to_string(&proof).unwrap().parse().unwrap(),
+            );
+            let response =
+                deploy_invoke(State(state.clone()), headers, Ok(Json(req.clone()))).await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(json!(null)),
+            )
+        }
+
+        #[tokio::test]
+        async fn held_deploy_passes_recheck_and_executor_after_approval() {
+            let rig = rig().await;
+            let artifact =
+                serde_json::to_vec(&json!({"max_count": 7, "schema_version": 1})).unwrap();
+            let digest = rig.store.stage(&artifact).unwrap();
+            let prior = target_state(&rig).await["state_sha256"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let req = apply_request(&digest, &prior, "op-deploy-1");
+
+            // The caller's grant covers no tools: held, nothing dispatched.
+            let (status, body) = send(&rig.state, &req).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            assert_eq!(body["status"], "held");
+            assert_eq!(
+                rig.client
+                    .get(format!("{}/policy", rig.target_base))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+
+            let holds = rig.state.approvals.as_ref().unwrap().list().unwrap();
+            assert_eq!(holds.len(), 1);
+            rig.state
+                .approvals
+                .as_ref()
+                .unwrap()
+                .decide(&holds[0].id, true, "oncall", None, now_secs())
+                .unwrap();
+
+            // Resumed after approval: recheck passes, the executor writes.
+            let (status, body) = send(&rig.state, &req).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["ok"], true);
+            assert_eq!(body["simulation"], false);
+
+            // The target now enforces the exact staged artifact.
+            let installed = rig
+                .client
+                .get(format!("{}/policy", rig.target_base))
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert_eq!(&installed[..], &artifact[..]);
+            let refused = rig
+                .client
+                .post(format!("{}/evaluate", rig.target_base))
+                .json(&json!({"count": 8}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let allowed = rig
+                .client
+                .post(format!("{}/evaluate", rig.target_base))
+                .json(&json!({"count": 7}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(allowed.status(), StatusCode::OK);
+
+            // The receipt binds the state the executor observed after the write.
+            let after = target_state(&rig).await;
+            assert_eq!(
+                body["observed_state_sha256"].as_str().unwrap(),
+                after["state_sha256"].as_str().unwrap()
+            );
+            assert!(body["receipt"]["cp_hash"].is_string());
+            assert!(body["receipt"]["policy_digest"].is_string());
+
+            // The durable reservation closed; nothing is left to reconcile.
+            assert!(rig.state.operations.unresolved().unwrap().is_empty());
+            assert!(rig
+                .state
+                .operations
+                .unresolved_deploys()
+                .unwrap()
+                .is_empty());
+
+            // One approval, one call: the next call is held again.
+            let again = apply_request(
+                &digest,
+                after["state_sha256"].as_str().unwrap(),
+                "op-deploy-2",
+            );
+            let (status, body) = send(&rig.state, &again).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            assert_eq!(body["status"], "held");
+        }
+
+        #[tokio::test]
+        async fn bytes_swapped_after_approval_are_refused_at_predispatch_recheck() {
+            let rig = rig().await;
+            let artifact =
+                serde_json::to_vec(&json!({"max_count": 7, "schema_version": 1})).unwrap();
+            let digest = rig.store.stage(&artifact).unwrap();
+            let prior = target_state(&rig).await["state_sha256"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let req = apply_request(&digest, &prior, "op-deploy-9");
+            let (status, _) = send(&rig.state, &req).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let holds = rig.state.approvals.as_ref().unwrap().list().unwrap();
+            assert_eq!(holds.len(), 1);
+            rig.state
+                .approvals
+                .as_ref()
+                .unwrap()
+                .decide(&holds[0].id, true, "oncall", None, now_secs())
+                .unwrap();
+
+            // Bytes replaced behind the approved digest after the hold opened.
+            std::fs::write(
+                rig.store_dir.join(&digest),
+                br#"{"max_count":100000,"schema_version":1}"#,
+            )
+            .unwrap();
+
+            let (status, body) = send(&rig.state, &req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+            // Refused before any write: the target is untouched and the
+            // reservation closed as refused, never uncertain.
+            assert_eq!(
+                rig.client
+                    .get(format!("{}/policy", rig.target_base))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+            let after = target_state(&rig).await;
+            assert_eq!(after["state_sha256"].as_str().unwrap(), prior);
+            assert!(rig.state.operations.unresolved().unwrap().is_empty());
+            assert!(rig
+                .state
+                .operations
+                .unresolved_deploys()
+                .unwrap()
+                .is_empty());
+        }
+    }
 }
