@@ -11,6 +11,7 @@ pub mod rollup;
 pub mod session;
 pub mod siem;
 pub mod siem_webhook;
+pub mod signature;
 pub mod tls;
 
 pub use bus::bus_root_from_events;
@@ -50,5 +51,6 @@ pub use siem_webhook::{
     SiemWebhookError, SiemWebhookFormat, SiemWebhookShipper, WebhookPoster, DEFAULT_SECRET_HEADER,
     ENV_WEBHOOK_URL,
 };
+pub use signature::{HybridSignature, HybridVerifyError, SignatureComponent, SignatureScheme};
 
 pub mod caller;
