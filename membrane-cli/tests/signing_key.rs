@@ -126,11 +126,7 @@ fn group_readable_file_is_rejected() {
     let f = Fixture::new();
     let path = f.dir.join("key");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-    let out = f
-        .command()
-        .env("NOSTR_NSEC_FILE", path)
-        .output()
-        .unwrap();
+    let out = f.command().env("NOSTR_NSEC_FILE", path).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("chmod 600"));
     assert!(!err.contains(&f.key));
