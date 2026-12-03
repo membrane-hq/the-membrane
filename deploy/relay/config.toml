@@ -7,7 +7,7 @@
 relay_url = "wss://relay.example.com"
 name = "The Membrane Attestation Bus"
 description = "Self-hosted attestation bus for The Membrane (kinds 31990/31991 only)."
-pubkey = "b3d8544ddd5896f75ef66c210f5c0d6ded9f7925163ebcbc89e678bdc1e48c6a"
+pubkey = "7defb48e559fd58d94647e1b71d81909a0c4e163240e607e556729ce71ff8df8"
 contact = "mailto:admin@example.com"
 
 [database]
@@ -32,6 +32,8 @@ event_kind_allowlist = [31990, 31991]
 [authorization]
 # Operator pubkey(s) allowed to publish attestation events.
 # Add more hex pubkeys as needed (one per line).
+# Rotated 2026-12-03: the retired key (b3d8544ddd...e48c6a) was removed from
+# gate use; see docs/operator-identity-rotation.md.
 pubkey_whitelist = [
-  "b3d8544ddd5896f75ef66c210f5c0d6ded9f7925163ebcbc89e678bdc1e48c6a",
+  "7defb48e559fd58d94647e1b71d81909a0c4e163240e607e556729ce71ff8df8",
 ]

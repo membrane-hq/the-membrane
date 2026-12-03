@@ -33,6 +33,7 @@ The repo also includes a demo of the operator workflow: authorization checks and
 | [docs/reference-stack.md](docs/reference-stack.md) | Self-hosted deployment with local models, including air-gapped operation |
 | [docs/caller-identity.md](docs/caller-identity.md) | Caller-bound signed IACs and identity grants |
 | [docs/signing-key.md](docs/signing-key.md) | Signing-key handling |
+| [docs/operator-identity-rotation.md](docs/operator-identity-rotation.md) | Operator identity rotation record (2026-12-03) |
 | [docs/approval-gates.md](docs/approval-gates.md) | Holding out-of-scope tool calls for operator approval |
 | [docs/operator-oidc.md](docs/operator-oidc.md) | Operator identity through an IdP (Okta, Entra ID) |
 | [docs/edge-deployment.md](docs/edge-deployment.md) | Edge assertions and the required-path deployment |
