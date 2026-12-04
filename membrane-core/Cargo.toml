@@ -17,6 +17,7 @@ async-trait.workspace = true
 base64 = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 hex.workspace = true
+ml-dsa.workspace = true
 nostr.workspace = true
 nostr-sdk.workspace = true
 reqwest.workspace = true

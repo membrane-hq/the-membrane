@@ -2111,6 +2111,7 @@ mod tool_invoke_policy_tests {
                     tool_allowlist: tools.clone(),
                     github_repo_allowlist: repos.clone(),
                     deploy_target_allowlist: vec![],
+                    ml_dsa_pubkey: None,
                     not_before: None,
                     expires_at: None,
                     valid_for: None,

@@ -21,6 +21,11 @@ pub struct IdentityGrant {
     /// Deploy target IDs this identity may touch; must also be in the registry list.
     #[serde(default)]
     pub deploy_target_allowlist: Vec<String>,
+    /// The identity's ML-DSA-65 (FIPS 204) verifying key, hex-encoded, bound
+    /// into the policy digest. Hybrid receipts from this caller verify
+    /// against it (receipt PQC hardening, docs/receipt-pqc-hardening.md).
+    #[serde(default)]
+    pub ml_dsa_pubkey: Option<String>,
     /// Unix seconds. The grant is not usable before this time. Absent means no lower bound.
     #[serde(default)]
     pub not_before: Option<i64>,
@@ -425,6 +430,7 @@ mod tests {
             tool_allowlist: vec!["github.comment".into()],
             github_repo_allowlist: vec!["a/b".into()],
             deploy_target_allowlist: vec![],
+            ml_dsa_pubkey: None,
             not_before: None,
             expires_at: None,
             valid_for: None,

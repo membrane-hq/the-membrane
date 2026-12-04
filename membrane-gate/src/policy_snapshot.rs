@@ -123,6 +123,9 @@ fn grant_view(grant: &IdentityGrant) -> serde_json::Value {
     if !grant.deploy_target_allowlist.is_empty() {
         view["deploy_target_allowlist"] = json!(sorted(&grant.deploy_target_allowlist));
     }
+    if let Some(ml_dsa_pubkey) = &grant.ml_dsa_pubkey {
+        view["ml_dsa_pubkey"] = json!(ml_dsa_pubkey);
+    }
     view
 }
 
@@ -226,6 +229,7 @@ mod tests {
             tool_allowlist: vec!["github.comment".into()],
             github_repo_allowlist: vec!["a/b".into()],
             deploy_target_allowlist: vec![],
+            ml_dsa_pubkey: None,
             not_before: None,
             expires_at: None,
             valid_for: None,
@@ -282,6 +286,27 @@ mod tests {
         assert_eq!(
             base,
             effective_policy_digest(&reordered, &reordered, &grant, None).unwrap()
+        );
+    }
+
+    #[test]
+    fn pqc_binding_changes_the_digest_only_when_set() {
+        let registry = mk_registry(vec![("id", grant())]);
+        let base = effective_policy_digest(&registry, &registry, &grant(), None).unwrap();
+
+        // A bound ML-DSA-65 key is part of the enforced policy.
+        let mut bound = grant();
+        bound.ml_dsa_pubkey = Some("ab".repeat(32));
+        assert_ne!(
+            base,
+            effective_policy_digest(&registry, &registry, &bound, None).unwrap()
+        );
+
+        // Absent is exactly the pre-binding digest: adding the field to the
+        // struct does not re-digest any existing policy.
+        assert_eq!(
+            base,
+            effective_policy_digest(&registry, &registry, &grant(), None).unwrap()
         );
     }
 
