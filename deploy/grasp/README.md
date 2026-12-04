@@ -13,7 +13,7 @@ Self-hosted [GRASP](https://ngit.dev/grasp/) instance for **the-membrane** git b
 
 | Doppler secret | Role | Pubkey (hex) |
 |---|---|---|
-| `NOSTR_NSEC` | Membrane attestation bus, gate, rollup signer | `b3d8544ddd5896f75ef66c210f5c0d6ded9f7925163ebcbc89e678bdc1e48c6a` |
+| `NOSTR_NSEC` | Membrane attestation bus, gate, rollup signer | `7defb48e559fd58d94647e1b71d81909a0c4e163240e607e556729ce71ff8df8` (rotated 2026-12-03, see [operator-identity-rotation](../../docs/operator-identity-rotation.md)) |
 | `NGIT_NSEC` | ngit.dev / gitworkshop maintainer (`ngit init`, Grasp pushes) | `6b497b5b4e29623c6166c3f114cfb8344c01a536a45af84fdd4c5072d2083bd2` (`npub1ddyhkk6w993rcctxc0c3fnacx3xqrffk53d0sn7af3g895sg80fqa9hza9`) |
 
 - **Never** use `NGIT_NSEC` for membrane gate or relay deploys.
