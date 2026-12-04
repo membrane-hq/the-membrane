@@ -662,6 +662,7 @@ dependencies = [
  "block-buffer 0.12.1",
  "const-oid",
  "crypto-common 0.2.2",
+ "ctutils",
 ]
 
 [[package]]
@@ -904,6 +905,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
 dependencies = [
  "digest 0.10.7",
+]
+
+[[package]]
+name = "hmac"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
+dependencies = [
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -1330,12 +1340,14 @@ dependencies = [
  "hex",
  "membrane-core",
  "membrane-gate",
+ "ml-dsa",
  "nostr",
  "reqwest",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha2 0.11.1",
+ "slh-dsa",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1354,12 +1366,15 @@ dependencies = [
  "nostr",
  "nostr-sdk",
  "proptest",
+ "rand 0.10.3",
+ "rand_core 0.10.1",
  "rcgen",
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "slh-dsa",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -1632,7 +1647,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
 dependencies = [
  "digest 0.10.7",
- "hmac",
+ "hmac 0.12.1",
 ]
 
 [[package]]
@@ -2321,6 +2336,25 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "slh-dsa"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dd7976c8380341ee0de5d3f492465e8dd7d4f8a8d77819676346de9143313a8"
+dependencies = [
+ "const-oid",
+ "digest 0.11.3",
+ "hmac 0.13.0",
+ "hybrid-array",
+ "pkcs8",
+ "rand_core 0.10.1",
+ "sha2 0.11.1",
+ "shake",
+ "signature 3.0.0",
+ "typenum",
+ "zerocopy",
+]
 
 [[package]]
 name = "smallvec"

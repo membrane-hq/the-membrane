@@ -29,6 +29,7 @@ use membrane_gate::{
 };
 
 use membrane_cli::signing_key::SigningKeyArgs;
+use membrane_core::anchor::{self, Anchor};
 use membrane_core::log_tree::{InclusionProof, InclusionProofJson, OrderedLogTree, SignedTreeHead};
 
 mod chat;
@@ -64,6 +65,11 @@ enum Commands {
     Rollup {
         #[command(subcommand)]
         command: RollupCommands,
+    },
+    /// Key ceremonies (operator keys, PQC keys)
+    Keygen {
+        #[command(subcommand)]
+        command: KeygenCommands,
     },
     /// Evidence and SIEM/SOC export operations
     Evidence {
@@ -230,6 +236,20 @@ enum RegistryCommands {
 }
 
 #[derive(Subcommand)]
+enum KeygenCommands {
+    /// Generate a post-quantum keypair; the secret key lands in a mode-0600
+    /// file, the public key prints to stdout and to <out>.pub
+    Pqc {
+        /// ml-dsa-65 (receipt signing) or slh-dsa-shake-128s (archive anchors)
+        #[arg(long)]
+        scheme: String,
+        /// Secret key output path (hex, mode 0600)
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum LogCommands {
     /// Compute the ordered log root over a receipt file (one entry per line;
     /// each line's raw bytes are one log entry, e.g. canonical receipt JSON)
@@ -266,6 +286,31 @@ enum LogCommands {
         /// Unix seconds; defaults to now
         #[arg(long)]
         timestamp: Option<u64>,
+    },
+    /// Anchor the receipt log: sign the current root with the operator's
+    /// SLH-DSA key and append the anchor to the chain file (JSONL)
+    Anchor {
+        #[arg(long)]
+        input: PathBuf,
+        /// SLH-DSA secret key file (hex, mode 0600)
+        #[arg(long)]
+        key_file: PathBuf,
+        /// Anchor chain file (one anchor JSON per line, oldest first)
+        #[arg(long)]
+        chain: PathBuf,
+        /// Unix seconds; defaults to now
+        #[arg(long)]
+        timestamp: Option<u64>,
+    },
+    /// Walk an anchor chain: signatures, hash links, monotone sizes, and an
+    /// optional pinned operator pubkey. This is the outsider evidence check:
+    /// it needs nothing but the chain file.
+    AnchorVerify {
+        #[arg(long)]
+        chain: PathBuf,
+        /// Expected SLH-DSA public key (hex); anchors from any other key fail
+        #[arg(long)]
+        pubkey: Option<String>,
     },
     /// Verify a signed tree head JSON against the operator --pubkey
     SthVerify {
@@ -576,7 +621,19 @@ async fn main() -> Result<()> {
                 input,
                 timestamp,
             } => log_sth(nsec, &input, timestamp),
+            LogCommands::Anchor {
+                input,
+                key_file,
+                chain,
+                timestamp,
+            } => log_anchor(&input, &key_file, &chain, timestamp),
+            LogCommands::AnchorVerify { chain, pubkey } => {
+                log_anchor_verify(&chain, pubkey.as_deref())
+            }
             LogCommands::SthVerify { input, pubkey } => log_sth_verify(&input, &pubkey),
+        },
+        Commands::Keygen { command } => match command {
+            KeygenCommands::Pqc { scheme, out } => keygen_pqc(&scheme, &out),
         },
         Commands::Evidence { command } => match command {
             EvidenceCommands::Export {
@@ -1579,6 +1636,116 @@ fn log_verify(proof_path: &PathBuf, entry_file: &PathBuf, root_hex: &str) -> Res
     } else {
         bail!("proof does not verify against the given root")
     }
+}
+
+fn write_secret_key_file(path: &PathBuf, hex_key: &str) -> Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path).context("create key file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .context("chmod 0600 key file")?;
+    }
+    f.write_all(hex_key.as_bytes()).context("write key file")?;
+    f.write_all(b"\n").context("write key file")?;
+    Ok(())
+}
+
+fn read_hex_file(path: &PathBuf) -> Result<Vec<u8>> {
+    let text = std::fs::read_to_string(path).context("read key file")?;
+    let text = text.trim();
+    anyhow::ensure!(
+        text.len() % 2 == 0 && text.chars().all(|c| c.is_ascii_hexdigit()),
+        "key file is not even-length hex"
+    );
+    (0..text.len())
+        .step_by(2)
+        .map(|i| Ok(u8::from_str_radix(&text[i..i + 2], 16)?))
+        .collect()
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn keygen_pqc(scheme: &str, out: &PathBuf) -> Result<()> {
+    match scheme {
+        "ml-dsa-65" => {
+            use ml_dsa::KeyExport;
+            let (sk, vk) = membrane_core::signature::generate_ml_dsa_keypair();
+            write_secret_key_file(out, &hex_of(sk.to_bytes().as_slice()))?;
+            let pk = hex_of(vk.to_bytes().as_slice());
+            std::fs::write(out.with_extension("pub"), format!("{pk}\n"))?;
+            println!("OK: ML-DSA-65 keypair; secret {out:?} (0600), public key hex:\n{pk}");
+        }
+        "slh-dsa-shake-128s" => {
+            let (sk, vk) = anchor::generate_slh_dsa_keypair();
+            write_secret_key_file(out, &hex_of(sk.to_bytes().as_slice()))?;
+            let pk = hex_of(vk.to_bytes().as_slice());
+            std::fs::write(out.with_extension("pub"), format!("{pk}\n"))?;
+            println!("OK: SLH-DSA-SHAKE-128s anchor keypair; secret {out:?} (0600), public key hex:\n{pk}");
+        }
+        other => bail!("unknown scheme {other:?}: use ml-dsa-65 or slh-dsa-shake-128s"),
+    }
+    Ok(())
+}
+
+fn load_slh_dsa_sk(path: &PathBuf) -> Result<slh_dsa::SigningKey<anchor::AnchorSlhDsa>> {
+    let bytes = read_hex_file(path)?;
+    slh_dsa::SigningKey::<anchor::AnchorSlhDsa>::try_from(bytes.as_slice())
+        .map_err(|e| anyhow::anyhow!("invalid SLH-DSA secret key: {e}"))
+}
+
+fn log_anchor(
+    input: &PathBuf,
+    key_file: &PathBuf,
+    chain: &PathBuf,
+    timestamp: Option<u64>,
+) -> Result<()> {
+    let sk = load_slh_dsa_sk(key_file)?;
+    let tree = OrderedLogTree::new(read_log_entries(input)?);
+    let ts = match timestamp {
+        Some(ts) => ts,
+        None => u64::try_from(now_secs()).context("system clock before epoch")?,
+    };
+    let existing = match std::fs::read_to_string(chain) {
+        Ok(text) => anchor::parse_chain(&text).context("parse existing anchor chain")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).context("read anchor chain"),
+    };
+    let anchor = Anchor::sign(tree.tree_size(), tree.root(), ts, existing.last(), &sk);
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(chain)
+        .context("open anchor chain")?;
+    writeln!(f, "{}", serde_json::to_string(&anchor)?).context("append anchor")?;
+    println!(
+        "OK: anchor #{} appended to {chain:?} (tree_size {}, root {})",
+        existing.len() + 1,
+        anchor.tree_size,
+        anchor.root
+    );
+    println!("{}", serde_json::to_string_pretty(&anchor)?);
+    Ok(())
+}
+
+fn log_anchor_verify(chain: &PathBuf, pubkey: Option<&str>) -> Result<()> {
+    let text = std::fs::read_to_string(chain).context("read anchor chain")?;
+    let anchors = anchor::parse_chain(&text).context("parse anchor chain")?;
+    let first_size = anchors.first().map(|a| a.tree_size).unwrap_or(0);
+    let last = anchors.last().cloned();
+    let n = anchor::verify_chain(&anchors, pubkey).context("anchor chain verification failed")?;
+    match last {
+        Some(last) => println!(
+            "OK: {n} anchors verified (sizes {first_size}..{}, latest root {}, latest timestamp {})",
+            last.tree_size, last.root, last.timestamp
+        ),
+        None => println!("OK: {n} anchors verified"),
+    }
+    Ok(())
 }
 
 fn log_sth(nsec: SigningKeyArgs, input: &PathBuf, timestamp: Option<u64>) -> Result<()> {

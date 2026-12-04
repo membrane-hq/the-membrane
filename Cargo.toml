@@ -40,5 +40,21 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 membrane-core = { path = "membrane-core" }
 ml-dsa = "0.1"
+slh-dsa = "0.2"
+rand = "0.10"
+rand_core = "0.10"
 membrane-gate = { path = "membrane-gate" }
 membrane-proof-target = { path = "membrane-proof-target" }
+
+# SLH-DSA is unusably slow unoptimized; keep dev/test builds of the hash-based
+# signer and its hash primitives optimized so debug `cargo test` stays fast.
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.membrane-core]
+opt-level = 3
