@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn wrong_key_is_rejected_by_pin() {
         let (sk1, _vk1) = generate_slh_dsa_keypair();
-        let (sk2, vk2) = generate_slh_dsa_keypair();
+        let (_sk2, vk2) = generate_slh_dsa_keypair();
         let a1 = Anchor::sign(10, root(1), 1_700_000_000, None, &sk1);
         let pin = hex_encode(vk2.to_bytes().as_slice());
         assert_eq!(

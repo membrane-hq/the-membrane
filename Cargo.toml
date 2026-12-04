@@ -52,8 +52,6 @@ membrane-proof-target = { path = "membrane-proof-target" }
 opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
-[profile.dev.package.sha3]
-opt-level = 3
 [profile.dev.package.keccak]
 opt-level = 3
 [profile.dev.package.hmac]
