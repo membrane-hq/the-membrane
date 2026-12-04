@@ -50,7 +50,7 @@ Send each signed request within 60 seconds of signing. Each request needs a new 
 - For an automated check with bounded readiness, assertions and cleanup, use
   `bash scripts/evaluate-local.sh` ([evaluation notes](agent-evaluation.md)).
 
-- This quickstart runs without a relay. Without one, `iac issue` and `gate start` wait roughly 10 to 20 seconds and log connection errors, then continue. A relay adds receipt publishing, ending sessions and evidence export. To run one locally, use the [operator walkthrough](operator-walkthrough.md).
+- This quickstart runs without a relay. With no relay listening on the default `ws://127.0.0.1:7777`, `iac issue`, `iac reissue` and `gate start` detect that in about a second, print a one-line notice, and run local-only (events are signed but not published). Pass `--no-relay` (or set `MEMBRANE_NO_RELAY=1`) to choose local mode explicitly and skip the probe. A relay you name with `--relay` is never swapped out silently. A relay adds receipt publishing, ending sessions and evidence export. To run one locally, use the [operator walkthrough](operator-walkthrough.md).
 - `MEMBRANE_DEV_MOCK_MODEL=1` returns a canned model reply. It is for local checks only.
 - Clean up with `kill %1` and `rm -r "$PILOT_DIR"`.
 - Next: [caller identity](caller-identity.md) and the [GitHub connector](github-connector.md).

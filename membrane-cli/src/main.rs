@@ -44,8 +44,41 @@ use config::{config_path, write_example_config, MembraneConfig};
     about = "The Membrane Phase 0 prototype — Nostr attestation bus"
 )]
 struct Cli {
+    /// Run without an attestation-bus relay: events are signed locally and
+    /// nothing is published or fetched (same as MEMBRANE_NO_RELAY=1 or
+    /// --relay local://). Without this flag, an unreachable default
+    /// localhost relay is detected in about a second and local mode is
+    /// used automatically, with a notice.
+    #[arg(long, global = true, env = "MEMBRANE_NO_RELAY")]
+    no_relay: bool,
     #[command(subcommand)]
     command: Commands,
+}
+
+static NO_RELAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+const DEFAULT_LOCAL_RELAY: &str = "ws://127.0.0.1:7777";
+
+/// Pick the relay URL a command should actually use. `--no-relay` (or
+/// `MEMBRANE_NO_RELAY`) forces the local bus. Otherwise, only the built-in
+/// default loopback relay is probed: if nothing listens there, say so and
+/// run local-only instead of stalling 10-20s on connection errors. A relay
+/// the operator named explicitly is never silently swapped out.
+async fn effective_relay(relay: &str) -> String {
+    if NO_RELAY.get().copied().unwrap_or(false) {
+        eprintln!("relay: --no-relay set; running local-only (no receipts published to a bus)");
+        return "local://".to_string();
+    }
+    if relay == DEFAULT_LOCAL_RELAY
+        && !membrane_core::nostr_bus::relay_reachable(relay, std::time::Duration::from_millis(1000))
+            .await
+    {
+        eprintln!(
+            "relay: no relay listening at {relay}; running local-only (no receipts published to a bus). \
+             Start a relay or pass --relay <url> to publish; pass --no-relay to silence this notice."
+        );
+        return "local://".to_string();
+    }
+    relay.to_string()
 }
 
 #[derive(Subcommand)]
@@ -570,6 +603,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let _ = NO_RELAY.set(cli.no_relay);
     match cli.command {
         Commands::Bus { command } => match command {
             BusCommands::PublishTest { relay, nsec } => bus_publish_test(&relay, nsec).await,
@@ -926,6 +960,8 @@ async fn gate_start(
     iac_path: &PathBuf,
     listen: &str,
 ) -> Result<()> {
+    let relay_owned = effective_relay(relay).await;
+    let relay = relay_owned.as_str();
     let keys = load_keys(nsec)?;
     let registry = ChannelRegistry::load(registry_path)?;
     let default_iac: IntentAuthorizationCredential =
@@ -1294,6 +1330,8 @@ async fn iac_issue(args: IacIssueArgs<'_>) -> Result<()> {
         caller_pubkey,
         out,
     } = args;
+    let relay_owned = effective_relay(relay).await;
+    let relay = relay_owned.as_str();
     let keys = load_keys(nsec)?;
     let now = now_secs();
     let scope_id = scope_id
@@ -1384,6 +1422,8 @@ async fn iac_reissue(
     if previous == out {
         bail!("--out must differ from --previous; the old credential is kept as evidence");
     }
+    let relay_owned = effective_relay(relay).await;
+    let relay = relay_owned.as_str();
     let keys = load_keys(nsec)?;
     let now = now_secs();
     let old: IntentAuthorizationCredential =
