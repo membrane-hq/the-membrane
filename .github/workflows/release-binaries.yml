@@ -1,0 +1,102 @@
+name: Release binaries
+# Prebuilt `membrane` CLI binaries for Linux and macOS, attached to the
+# GitHub Release for a version tag. Container images are published by
+# publish-images.yml and are untouched by this workflow.
+#
+# - tag push v*: build all targets, attach to the release for that tag
+#   (created as a pre-release if it does not exist yet)
+# - workflow_dispatch with a tag: same, for an existing tag
+# - pull_request touching this file: build only, nothing is uploaded, so the
+#   matrix is proven before it ever runs on a release
+#
+# As in publish-images.yml, the release commit must be an ancestor of
+# protected main: only merged, reviewed code is released.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing version tag to build and attach binaries to (e.g. v0.2.0)'
+        required: true
+        type: string
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - '.github/workflows/release-binaries.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,    target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest,     target: aarch64-apple-darwin }
+          - { os: macos-15-intel,   target: x86_64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
+      - name: Verify the release commit is on protected main
+        if: github.event_name != 'pull_request'
+        run: |
+          git fetch --quiet origin main
+          git merge-base --is-ancestor HEAD origin/main || {
+            echo "FAIL: $(git rev-parse HEAD) is not an ancestor of protected main; refusing to release unreviewed code."
+            exit 1
+          }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --locked -p membrane-cli --bin membrane --target ${{ matrix.target }}
+      - name: Smoke test the built binary
+        if: runner.os == 'macOS' || matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          bin=target/${{ matrix.target }}/release/membrane
+          "$bin" --help > /dev/null
+      - name: Package
+        id: pkg
+        run: |
+          name="membrane-${{ matrix.target }}"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then ver="pr-${{ github.event.number }}"; \
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then ver="${{ inputs.tag }}"; \
+          else ver="${GITHUB_REF_NAME}"; fi
+          mkdir -p "dist/$name"
+          cp target/${{ matrix.target }}/release/membrane "dist/$name/"
+          cp README.md LICENSE* "dist/$name/" 2>/dev/null || true
+          tar -C dist -czf "dist/$name-$ver.tar.gz" "$name"
+          (cd dist && (sha256sum "$name-$ver.tar.gz" 2>/dev/null || shasum -a 256 "$name-$ver.tar.gz") > "$name-$ver.tar.gz.sha256")
+          echo "archive=dist/$name-$ver.tar.gz" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: membrane-${{ matrix.target }}
+          path: |
+            ${{ steps.pkg.outputs.archive }}
+            ${{ steps.pkg.outputs.archive }}.sha256
+          if-no-files-found: error
+  release:
+    name: attach to release
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release if missing, then attach binaries and checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          ls -l dist
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --prerelease --notes "Prebuilt membrane CLI binaries. Verify with the .sha256 files."
+          gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 --clobber
