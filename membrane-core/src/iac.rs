@@ -38,6 +38,10 @@ pub struct IntentAuthorizationCredential {
     pub parent_cp_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// Optional ML-DSA-65 signature (hex) over the same digest as
+    /// `signature`; outside the signable view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +150,7 @@ impl IntentAuthorizationCredential {
             valid_until,
             parent_cp_hash: parent_cp_hash.into(),
             signature: None,
+            pqc_signature: None,
         }
     }
 
@@ -157,6 +162,33 @@ impl IntentAuthorizationCredential {
         let sig = keys.sign_schnorr(&message);
         self.signature = Some(hex::encode(sig.serialize()));
         Ok(())
+    }
+
+    /// Add the ML-DSA-65 signature over the same digest. Call after the
+    /// content is final; the Schnorr `sign` stays the primary signature.
+    pub fn sign_pqc(
+        &mut self,
+        key: &ml_dsa::SigningKey<ml_dsa::MlDsa65>,
+    ) -> Result<(), IacVerifyError> {
+        let bytes = crate::canonical::canonical_json_bytes(&self.signable_view())?;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        self.pqc_signature = Some(crate::signature::pqc_sign_hex(&digest, key));
+        Ok(())
+    }
+
+    /// Verify the ML-DSA-65 component against the operator's bound key.
+    pub fn verify_pqc(
+        &self,
+        key: &ml_dsa::VerifyingKey<ml_dsa::MlDsa65>,
+    ) -> Result<(), IacVerifyError> {
+        let sig = self
+            .pqc_signature
+            .as_deref()
+            .ok_or(IacVerifyError::MissingSignature)?;
+        let bytes = crate::canonical::canonical_json_bytes(&self.signable_view())?;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        crate::signature::pqc_verify_hex(&digest, key, sig)
+            .map_err(|_| IacVerifyError::InvalidSignature)
     }
 
     /// Verify Schnorr signature over canonical signable fields.
@@ -280,6 +312,7 @@ impl IntentAuthorizationCredential {
 
         let mut next = self.clone();
         next.signature = None;
+        next.pqc_signature = None;
         next.caller_pubkey = Some(caller);
         next.valid_until = req.now + req.ttl_secs;
         next.parent_cp_hash = req.parent_cp_hash.clone();
@@ -392,6 +425,7 @@ mod tests {
             valid_until: 4_102_444_800,
             parent_cp_hash: "0".repeat(64),
             signature: None,
+            pqc_signature: None,
         }
     }
 
@@ -546,5 +580,29 @@ mod tests {
         assert!(!old.is_valid_at(1_000));
         let (next, _) = old.reissue(&keys.public_key().to_hex(), &req()).unwrap();
         assert!(next.is_valid_at(1_000));
+    }
+
+    #[test]
+    fn pqc_signature_is_additive_and_bound_to_content() {
+        let keys = Keys::generate();
+        let (sk, vk) = crate::signature::generate_ml_dsa_keypair();
+        let mut iac = sample_iac();
+        iac.sign(&keys).unwrap();
+        let classical_only = serde_json::to_string(&iac).unwrap();
+        assert!(!classical_only.contains("pqc_signature"));
+        iac.sign_pqc(&sk).unwrap();
+        // Schnorr signature is unchanged by adding the PQC one.
+        iac.verify_signature(&keys.public_key().to_hex()).unwrap();
+        iac.verify_pqc(&vk).unwrap();
+        // Content change breaks the PQC signature.
+        let mut tampered = iac.clone();
+        tampered.model_allowlist.push("evil".into());
+        assert!(tampered.verify_pqc(&vk).is_err());
+        // Wrong key and missing component fail.
+        let (_, other) = crate::signature::generate_ml_dsa_keypair();
+        assert!(iac.verify_pqc(&other).is_err());
+        assert!(sample_iac().verify_pqc(&vk).is_err());
+        // Old JSON (no pqc field) still parses.
+        let _: IntentAuthorizationCredential = serde_json::from_str(&classical_only).unwrap();
     }
 }
