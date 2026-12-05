@@ -226,11 +226,47 @@ pub struct MembraneBusEvent {
     pub event: MembraneEvent,
 }
 
+/// True for the in-process bus schemes (`memory://`, `local://`): events are
+/// signed locally and nothing is published or fetched over the network.
+pub fn is_local_bus(relay_url: &str) -> bool {
+    relay_url.starts_with("memory://") || relay_url.starts_with("local://")
+}
+
+/// Quick TCP reachability probe for a `ws://` / `wss://` relay URL. Returns
+/// false on parse failure, DNS failure, refusal, or timeout. Local buses
+/// count as reachable. Used to detect "no relay running" in about a second
+/// instead of waiting out the websocket client's retry loop.
+pub async fn relay_reachable(relay_url: &str, timeout: Duration) -> bool {
+    if is_local_bus(relay_url) {
+        return true;
+    }
+    let (default_port, rest) = if let Some(r) = relay_url.strip_prefix("wss://") {
+        (443u16, r)
+    } else if let Some(r) = relay_url.strip_prefix("ws://") {
+        (80u16, r)
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let target = if authority.contains(':') && !authority.ends_with(']') {
+        authority.to_string()
+    } else {
+        format!("{authority}:{default_port}")
+    };
+    matches!(
+        tokio::time::timeout(timeout, tokio::net::TcpStream::connect(target)).await,
+        Ok(Ok(_))
+    )
+}
+
 pub async fn fetch_membrane_bus_events(
     relay_url: &str,
     since: Option<i64>,
     limit: usize,
 ) -> Result<Vec<MembraneBusEvent>> {
+    if is_local_bus(relay_url) {
+        return Ok(Vec::new());
+    }
     crate::tls::install_default_provider();
     let client = Client::new(Keys::generate());
     client.add_relay(relay_url).await?;
@@ -299,6 +335,28 @@ pub fn npub_from_keys(keys: &Keys) -> Result<String> {
 mod tests {
     use super::*;
     use crate::event::{MembranePayload, RouterSessionPayload};
+
+    #[tokio::test]
+    async fn local_bus_is_reachable_and_empty() {
+        assert!(is_local_bus("local://x") && is_local_bus("memory://y"));
+        assert!(relay_reachable("local://", Duration::from_millis(50)).await);
+        assert!(fetch_membrane_bus_events("local://", None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn dead_loopback_relay_is_detected_fast() {
+        // Bind then drop to find a port nothing listens on.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let start = std::time::Instant::now();
+        assert!(!relay_reachable(&format!("ws://127.0.0.1:{port}"), Duration::from_secs(2)).await);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(!relay_reachable("http://nope", Duration::from_millis(50)).await);
+    }
 
     #[test]
     fn recovery_rejects_unsigned_spoofed_inner_events() {
