@@ -2,7 +2,9 @@
 
 Runs a real gate locally, sends one signed call that is allowed, then replays it and sends one without a caller proof. Both are refused.
 
-Requires Rust (stable), a C toolchain, `git`, `jq` and `curl`. No Docker and no paid API. First build takes one to two minutes.
+**No Rust toolchain?** Each version tag's [GitHub Release](https://github.com/membrane-hq/the-membrane/releases) carries prebuilt `membrane` binaries for Linux and macOS (x86_64 and arm64) with `.sha256` files. Download, verify (`shasum -a 256 -c <file>.sha256`), unpack, and put `membrane` on your `PATH`. The `operator-request` helper used in steps 2 and 4 is not in the archive; with the prebuilt binary, use `membrane init --local-eval` (below) for setup, and build the helper from source for step 4.
+
+Building from source requires Rust (stable), a C toolchain, `git`, `jq` and `curl`. No Docker and no paid API. First build takes one to two minutes.
 
 ```bash
 # 1. build
