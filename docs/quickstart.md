@@ -41,6 +41,18 @@ Expected: `200`, then `403` with `caller authentication failed: replay or replay
 
 Send each signed request within 60 seconds of signing. Each request needs a new proof.
 
+## Faster path: `membrane init --local-eval`
+
+Steps 2 and 3's setup in one command. It generates throwaway operator and caller keys (mode 0600), an exact grant for the caller, runs `registry migrate`, and issues a 15-minute signed scope, all with no relay:
+
+```bash
+membrane init --local-eval --dir ./ev      # add --repo owner/name to allow a GitHub repo
+NOSTR_NSEC_FILE=./ev/operator.nsec MEMBRANE_DEV_MOCK_MODEL=1 \
+  membrane --no-relay gate start --registry ./ev/registry.yaml --iac ./ev/iac.json
+```
+
+The output directory carries `LOCAL-EVAL-ONLY.txt` and the registry a `LOCAL-EVAL` header comment: generated test keys, mock model, local bus. Not for production. Then continue at step 4 above. It refuses to overwrite an existing setup.
+
 ## Notes
 
 - The initial `registry migrate` records a fresh policy epoch for the generated

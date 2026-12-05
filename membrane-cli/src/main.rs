@@ -156,8 +156,24 @@ enum Commands {
         #[command(subcommand)]
         command: RegistryCommands,
     },
-    /// Write default config to ~/.config/membrane/config.yaml
-    Init,
+    /// Write default config to ~/.config/membrane/config.yaml. With
+    /// --local-eval, one command sets up a throwaway local evaluation
+    /// directory instead: operator and caller keys, an exact grant for the
+    /// caller, registry migrate, and a signed scope (no relay, mock model).
+    Init {
+        /// Create a LOCAL-EVAL profile (generated test keys, mock model,
+        /// local bus). Not for production: see LOCAL-EVAL-ONLY.txt in the
+        /// output directory.
+        #[arg(long)]
+        local_eval: bool,
+        /// Output directory for --local-eval (default ./membrane-local-eval)
+        #[arg(long, requires = "local_eval")]
+        dir: Option<PathBuf>,
+        /// Also allow this GitHub repo (owner/name) for the caller's
+        /// github.* tools
+        #[arg(long, requires = "local_eval")]
+        repo: Option<String>,
+    },
     /// Launch the local interactive dashboard (no secrets or relay required)
     #[cfg(feature = "demo")]
     Demo {
@@ -818,7 +834,17 @@ async fn main() -> Result<()> {
             RegistryCommands::Apply { candidate, to } => registry_apply(&candidate, &to),
             RegistryCommands::Migrate { to } => registry_migrate(&to),
         },
-        Commands::Init => run_init(),
+        Commands::Init {
+            local_eval,
+            dir,
+            repo,
+        } => {
+            if local_eval {
+                run_init_local_eval(dir, repo).await
+            } else {
+                run_init()
+            }
+        }
     }
 }
 
@@ -902,6 +928,102 @@ fn run_init() -> Result<()> {
     write_example_config(&path)?;
     println!("wrote {}", path.display());
     println!("edit gate_url / relay_url / model for your setup");
+    Ok(())
+}
+
+fn write_new_key_file(path: &Path, keys: &nostr::Keys) -> Result<()> {
+    use nostr::ToBech32;
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    file.write_all(keys.secret_key().to_bech32()?.as_bytes())?;
+    Ok(())
+}
+
+/// One-command local evaluation setup. Everything it creates is generated
+/// test material for a throwaway directory: keys, an exact grant for one
+/// caller, a freshly migrated registry, and a 15-minute signed scope.
+async fn run_init_local_eval(dir: Option<PathBuf>, repo: Option<String>) -> Result<()> {
+    let dir = dir.unwrap_or_else(|| PathBuf::from("membrane-local-eval"));
+    std::fs::create_dir_all(&dir).context("create output directory")?;
+    anyhow::ensure!(
+        !dir.join("operator.nsec").exists(),
+        "{} already holds a local-eval setup; pick another --dir or remove it",
+        dir.display()
+    );
+    let operator = nostr::Keys::generate();
+    let caller = nostr::Keys::generate();
+    write_new_key_file(&dir.join("operator.nsec"), &operator)?;
+    write_new_key_file(&dir.join("caller.nsec"), &caller)?;
+    let caller_pk = caller.public_key().to_hex();
+    let operator_pk = operator.public_key().to_hex();
+    let repos: Vec<String> = repo.into_iter().collect();
+    let registry = serde_json::json!({
+        "permitted_channels": ["local-llm"],
+        "forbidden_exports": ["cloud-telemetry", "training-retention"],
+        "model_allowlist": ["sha256:demo-model"],
+        "delta_t_secs": 300,
+        "model_api_url": "http://127.0.0.1:8080",
+        "github_repo_allowlist": repos,
+        "identities": { caller_pk.clone(): {
+            "revoked": false,
+            "scopes": ["pilot-scope"], "permitted_channels": ["local-llm"],
+            "model_allowlist": ["sha256:demo-model"],
+            "tool_allowlist": ["github.comment", "github.issue.read"],
+            "github_repo_allowlist": repos
+        }}
+    });
+    let registry_path = dir.join("registry.yaml");
+    std::fs::write(
+        &registry_path,
+        format!(
+            "# LOCAL-EVAL profile: generated test registry. Not for production.\n{}",
+            serde_yaml::to_string(&registry)?
+        ),
+    )?;
+    std::fs::write(
+        dir.join("LOCAL-EVAL-ONLY.txt"),
+        "LOCAL-EVAL profile created by `membrane init --local-eval`.\n\
+         Keys here are generated test keys, the model is a mock, and the bus is\n\
+         local-only (no receipts published). The registry migrate step was an\n\
+         explicit trust reset for this throwaway registry. Do not reuse any of\n\
+         this for production; generate real keys and use `registry apply`.\n",
+    )?;
+    registry_migrate(&registry_path)?;
+    let iac_path = dir.join("iac.json");
+    iac_issue(IacIssueArgs {
+        relay: "local://",
+        nsec: SigningKeyArgs {
+            nsec_file: Some(dir.join("operator.nsec")),
+        },
+        model: "sha256:demo-model",
+        scope_id: Some("pilot-scope"),
+        ttl_secs: 900,
+        parent_cp_hash: None,
+        channels: &["local-llm".to_string()],
+        tools: &[],
+        caller_pubkey: &caller_pk,
+        out: &iac_path,
+    })
+    .await?;
+    let d = dir.display();
+    println!();
+    println!("=== LOCAL-EVAL profile ready in {d} (test keys, mock model, local bus; not for production) ===");
+    println!("operator pubkey: {operator_pk}");
+    println!("caller pubkey:   {caller_pk}");
+    println!("scope valid 15 min; start the gate (mock model):");
+    println!(
+        "  NOSTR_NSEC_FILE={d}/operator.nsec MEMBRANE_DEV_MOCK_MODEL=1 membrane --no-relay gate start --registry {d}/registry.yaml --iac {d}/iac.json"
+    );
+    println!("then follow docs/quickstart.md step 4 to sign and send a call as the caller.");
     Ok(())
 }
 
