@@ -1755,7 +1755,7 @@ fn apply_operator_severs(
     use membrane_core::event::EventType;
     for event in events {
         if event.event_type != EventType::AlertDegraded
-            || membrane_core::nostr_bus::verify_membrane_event_signature(event, operator).is_err()
+            || crate::operations::verify_operator_event(event, operator).is_err()
         {
             continue;
         }

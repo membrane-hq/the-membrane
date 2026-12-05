@@ -122,9 +122,9 @@ bounded decision log with the mapped operator, without logging token/claims.
 ## Failure, caching and rotation
 
 - Required claims: `iss`, `aud`, `exp`, `sub`; `nbf` is checked when present.
-  Signature and algorithm must be RS256, ES256 or EdDSA, and `kid` must
+  Signature and algorithm must be RS256, ES256, ES384 or EdDSA, and `kid` must
   select a signing key of the matching family (RSA for RS256, P-256 for
-  ES256, Ed25519 for EdDSA). Issuer and audience match exactly; audience arrays are supported.
+  ES256, P-384 for ES384, Ed25519 for EdDSA). Issuer and audience match exactly; audience arrays are supported.
   There is no clock-skew grace. Synchronize the gate and IdP clocks.
 - JWKS is fetched on demand and cached for 300 seconds by default (allowed
   range 30-3600). An unknown `kid` refreshes the set, subject to a 30-second
