@@ -110,3 +110,24 @@ receipt and the anchor chain fail only if BOTH families fall.
   register theirs (same tap-based flow as today's keys).
 - Sizing check on the bus: 3.3 KB per receipt signature is fine; confirm
   relay event size limits with margin.
+
+## Hybrid signatures on live receipts (Schnorr + ML-DSA-65)
+
+Operators can now add an ML-DSA-65 signature next to the secp256k1 Schnorr
+signature on every receipt object the CLI signs: bus events, IACs, signed tree
+heads and rollup bundles. Both signatures cover the same digest (SHA-256 of the
+canonical JSON). The second one is carried in a `pqc_signature` field that sits
+outside the signable view, so classical verifiers are unaffected.
+
+- Sign: pass `--pqc-key-file` (or `MEMBRANE_PQC_KEY_FILE`). The file is the
+  32-byte ML-DSA-65 seed from `membrane keygen pqc --scheme ml-dsa-65`.
+- Bind: `membrane keygen operator-bundle --nsec-file F --out bundle.json`
+  signs the ML-DSA public key with the operator's Schnorr key
+  (`membrane-operator-key-bundle/v1`). `membrane keygen bundle-verify
+  --input bundle.json --pubkey <hex>` checks it.
+- Verify: `iac verify` and `sth-verify` check the PQC signature when
+  `--pqc-pubkey` (or `MEMBRANE_PQC_PUBKEY`) is set, and fail on a classical-only
+  object (no silent downgrade). A present signature is always checked
+  by the library verifiers.
+
+Gate-side policy (legacy cutoff, required scopes) is a follow-up PR.

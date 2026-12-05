@@ -134,6 +134,9 @@ pub struct SignedRollupBundle {
     /// §5.1.2). Absent for legacy bundles without a log commitment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sth: Option<crate::log_tree::SignedTreeHead>,
+    /// Optional ML-DSA-65 signature (hex) over the same digest as `signature`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_signature: Option<String>,
 }
 
 #[cfg(feature = "ots")]
@@ -162,7 +165,35 @@ impl SignedRollupBundle {
             bundle,
             signature: hex::encode(sig.serialize()),
             sth,
+            pqc_signature: None,
         })
+    }
+
+    /// Hybrid-sign: add the ML-DSA-65 signature over the bundle digest and,
+    /// when present, over the embedded tree head.
+    pub fn with_pqc(mut self, key: &ml_dsa::SigningKey<ml_dsa::MlDsa65>) -> Result<Self> {
+        let bytes = canonical_json_bytes(&self.bundle).context("canonical rollup bytes")?;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        self.pqc_signature = Some(crate::signature::pqc_sign_hex(&digest, key));
+        self.sth = self.sth.map(|s| s.with_pqc(key));
+        Ok(self)
+    }
+
+    /// Verify the ML-DSA-65 components against the operator's bound key.
+    pub fn verify_pqc(&self, key: &ml_dsa::VerifyingKey<ml_dsa::MlDsa65>) -> Result<()> {
+        let sig = self
+            .pqc_signature
+            .as_deref()
+            .context("rollup has no ML-DSA-65 signature")?;
+        let bytes = canonical_json_bytes(&self.bundle).context("canonical rollup bytes")?;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        crate::signature::pqc_verify_hex(&digest, key, sig)
+            .map_err(|e| anyhow::anyhow!("rollup ML-DSA-65 signature: {e}"))?;
+        if let Some(sth) = &self.sth {
+            sth.verify_pqc(key)
+                .map_err(|e| anyhow::anyhow!("rollup tree head ML-DSA-65 signature: {e}"))?;
+        }
+        Ok(())
     }
 
     pub fn ots_digest(&self) -> Result<[u8; 32]> {

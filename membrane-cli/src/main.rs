@@ -51,6 +51,21 @@ struct Cli {
     /// used automatically, with a notice.
     #[arg(long, global = true, env = "MEMBRANE_NO_RELAY")]
     no_relay: bool,
+    /// ML-DSA-65 signing key file (seed hex from `keygen pqc --scheme
+    /// ml-dsa-65`). When set, bus events, IACs, tree heads and rollups this
+    /// command signs also carry an ML-DSA-65 signature over the same digest
+    /// (hybrid). The Schnorr signature is unchanged.
+    #[arg(
+        long,
+        global = true,
+        env = "MEMBRANE_PQC_KEY_FILE",
+        value_name = "PATH"
+    )]
+    pqc_key_file: Option<PathBuf>,
+    /// Operator ML-DSA-65 verifying key (hex). When set, verify commands
+    /// also check the ML-DSA-65 signature and fail if it is absent.
+    #[arg(long, global = true, env = "MEMBRANE_PQC_PUBKEY")]
+    pqc_pubkey: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -79,6 +94,37 @@ async fn effective_relay(relay: &str) -> String {
         return "local://".to_string();
     }
     relay.to_string()
+}
+
+static PQC_SEED_HEX: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+static PQC_PUBKEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// The operator ML-DSA-65 signing key, when `--pqc-key-file` is set.
+fn pqc_signing_key() -> Option<ml_dsa::SigningKey<ml_dsa::MlDsa65>> {
+    let hex = PQC_SEED_HEX.get()?.as_deref()?;
+    // Validated at startup; cannot fail here.
+    membrane_core::signature::ml_dsa_signing_key_from_seed_hex(hex).ok()
+}
+
+/// The operator ML-DSA-65 verifying key, when `--pqc-pubkey` is set.
+fn pqc_verifying_key() -> Result<Option<ml_dsa::VerifyingKey<ml_dsa::MlDsa65>>> {
+    match PQC_PUBKEY.get().and_then(|o| o.as_deref()) {
+        Some(h) => Ok(Some(
+            membrane_core::signature::ml_dsa_verifying_key_from_hex(h)
+                .map_err(|e| anyhow::anyhow!("--pqc-pubkey: {e}"))?,
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Every CLI publisher goes through here so `--pqc-key-file` hybrid-signs
+/// every event it publishes.
+fn new_publisher(config: BusPublisherConfig) -> BusPublisher {
+    let publisher = BusPublisher::new(config);
+    match pqc_signing_key() {
+        Some(k) => publisher.with_pqc_key(k),
+        None => publisher,
+    }
 }
 
 #[derive(Subcommand)]
@@ -286,6 +332,24 @@ enum RegistryCommands {
 
 #[derive(Subcommand)]
 enum KeygenCommands {
+    /// Bind the operator's ML-DSA-65 key (--pqc-key-file) to its Schnorr
+    /// identity (--nsec-file): both keys sign one domain-separated digest.
+    /// Publish the bundle so verifiers learn the PQC key; pin the Schnorr
+    /// pubkey you already trust with `bundle-verify --pubkey`.
+    OperatorBundle {
+        #[command(flatten)]
+        nsec: SigningKeyArgs,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify an operator key bundle and print the bound ML-DSA-65 pubkey
+    BundleVerify {
+        #[arg(long)]
+        input: PathBuf,
+        /// Schnorr operator pubkey (64 hex) the bundle must be bound to
+        #[arg(long)]
+        pubkey: String,
+    },
     /// Generate a post-quantum keypair; the secret key lands in a mode-0600
     /// file, the public key prints to stdout and to <out>.pub
     Pqc {
@@ -620,6 +684,17 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let _ = NO_RELAY.set(cli.no_relay);
+    let seed_hex = match &cli.pqc_key_file {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).context("read --pqc-key-file")?;
+            membrane_core::signature::ml_dsa_signing_key_from_seed_hex(&text)
+                .map_err(|e| anyhow::anyhow!("--pqc-key-file: {e}"))?;
+            Some(text.trim().to_string())
+        }
+        None => None,
+    };
+    let _ = PQC_SEED_HEX.set(seed_hex);
+    let _ = PQC_PUBKEY.set(cli.pqc_pubkey.clone());
     match cli.command {
         Commands::Bus { command } => match command {
             BusCommands::PublishTest { relay, nsec } => bus_publish_test(&relay, nsec).await,
@@ -684,6 +759,8 @@ async fn main() -> Result<()> {
         },
         Commands::Keygen { command } => match command {
             KeygenCommands::Pqc { scheme, out } => keygen_pqc(&scheme, &out),
+            KeygenCommands::OperatorBundle { nsec, out } => keygen_operator_bundle(nsec, &out),
+            KeygenCommands::BundleVerify { input, pubkey } => keygen_bundle_verify(&input, &pubkey),
         },
         Commands::Evidence { command } => match command {
             EvidenceCommands::Export {
@@ -1033,7 +1110,7 @@ fn load_keys(nsec: SigningKeyArgs) -> Result<nostr::Keys> {
 
 async fn bus_publish_test(relay: &str, nsec: SigningKeyArgs) -> Result<()> {
     let keys = load_keys(nsec)?;
-    let publisher = BusPublisher::new(BusPublisherConfig {
+    let publisher = new_publisher(BusPublisherConfig {
         relay_url: relay.to_string(),
         keys: keys.clone(),
     });
@@ -1089,7 +1166,7 @@ async fn gate_start(
     let default_iac: IntentAuthorizationCredential =
         serde_json::from_str(&std::fs::read_to_string(iac_path)?)?;
 
-    let publisher = BusPublisher::new(BusPublisherConfig {
+    let publisher = new_publisher(BusPublisherConfig {
         relay_url: relay.to_string(),
         keys: keys.clone(),
     });
@@ -1354,7 +1431,10 @@ fn rollup_sign(nsec: SigningKeyArgs, input: &PathBuf, out: &PathBuf) -> Result<(
     let bundle: RollupBundle =
         serde_json::from_str(&std::fs::read_to_string(input)?).context("parse rollup bundle")?;
     validate_rollup_bundle(&bundle)?;
-    let signed = SignedRollupBundle::sign(bundle, &keys)?;
+    let mut signed = SignedRollupBundle::sign(bundle, &keys)?;
+    if let Some(pk) = pqc_signing_key() {
+        signed = signed.with_pqc(&pk)?;
+    }
     let json = serde_json::to_string_pretty(&signed)?;
     std::fs::write(out, json)?;
     println!("signed rollup written to {}", out.display());
@@ -1395,7 +1475,7 @@ async fn rollup_stamp(
         stamp.calendar_url
     );
 
-    let publisher = BusPublisher::new(BusPublisherConfig {
+    let publisher = new_publisher(BusPublisherConfig {
         relay_url: relay.to_string(),
         keys: keys.clone(),
     });
@@ -1481,9 +1561,12 @@ async fn iac_issue(args: IacIssueArgs<'_>) -> Result<()> {
     nostr::PublicKey::from_hex(caller_pubkey).context("caller public key")?;
     iac.caller_pubkey = Some(caller_pubkey.to_ascii_lowercase());
     iac.sign(&keys).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(pk) = pqc_signing_key() {
+        iac.sign_pqc(&pk).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
     let iac_hash = iac.hash_hex()?;
 
-    let publisher = BusPublisher::new(BusPublisherConfig {
+    let publisher = new_publisher(BusPublisherConfig {
         relay_url: relay.to_string(),
         keys: keys.clone(),
     });
@@ -1578,9 +1661,12 @@ async fn iac_reissue(
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     iac.sign(&keys).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(pk) = pqc_signing_key() {
+        iac.sign_pqc(&pk).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
     let iac_hash = iac.hash_hex()?;
 
-    let publisher = BusPublisher::new(BusPublisherConfig {
+    let publisher = new_publisher(BusPublisherConfig {
         relay_url: relay.to_string(),
         keys: keys.clone(),
     });
@@ -1728,6 +1814,9 @@ fn iac_sign(nsec: SigningKeyArgs, input: &PathBuf, out: &PathBuf) -> Result<()> 
         serde_json::from_str(&std::fs::read_to_string(input).context("read IAC input")?)
             .context("parse IAC")?;
     iac.sign(&keys).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(pk) = pqc_signing_key() {
+        iac.sign_pqc(&pk).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
     let json = serde_json::to_string_pretty(&iac)?;
     std::fs::write(out, json)?;
     println!("signed IAC written to {}", out.display());
@@ -1741,7 +1830,13 @@ fn iac_verify(input: &PathBuf, pubkey: &str) -> Result<()> {
             .context("parse IAC")?;
     iac.verify_signature(pubkey)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    println!("IAC signature valid for pubkey {pubkey}");
+    if let Some(vk) = pqc_verifying_key()? {
+        iac.verify_pqc(&vk)
+            .map_err(|e| anyhow::anyhow!("ML-DSA-65: {e}"))?;
+        println!("IAC signature valid for pubkey {pubkey} (Schnorr + ML-DSA-65)");
+    } else {
+        println!("IAC signature valid for pubkey {pubkey}");
+    }
     Ok(())
 }
 
@@ -1853,6 +1948,31 @@ fn keygen_pqc(scheme: &str, out: &PathBuf) -> Result<()> {
     Ok(())
 }
 
+fn keygen_operator_bundle(nsec: SigningKeyArgs, out: &PathBuf) -> Result<()> {
+    let keys = load_keys(nsec)?;
+    let pk = pqc_signing_key().context("--pqc-key-file (ML-DSA-65 seed) is required")?;
+    let bundle = membrane_core::signature::OperatorKeyBundle::create(&keys, &pk);
+    bundle.verify().map_err(|e| anyhow::anyhow!("{e}"))?;
+    std::fs::write(out, serde_json::to_string_pretty(&bundle)?)?;
+    println!("OK: operator key bundle written to {}", out.display());
+    println!("  schnorr pubkey: {}", bundle.schnorr_pubkey);
+    println!("  ml-dsa-65 pubkey: {}", bundle.ml_dsa_pubkey);
+    Ok(())
+}
+
+fn keygen_bundle_verify(input: &PathBuf, pubkey: &str) -> Result<()> {
+    let bundle: membrane_core::signature::OperatorKeyBundle =
+        serde_json::from_str(&std::fs::read_to_string(input)?).context("parse bundle")?;
+    anyhow::ensure!(
+        bundle.schnorr_pubkey.eq_ignore_ascii_case(pubkey),
+        "bundle is bound to a different Schnorr key than --pubkey"
+    );
+    bundle.verify().map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!("OK: bundle verifies under both keys");
+    println!("  ml-dsa-65 pubkey: {}", bundle.ml_dsa_pubkey);
+    Ok(())
+}
+
 fn load_slh_dsa_sk(path: &PathBuf) -> Result<slh_dsa::SigningKey<anchor::AnchorSlhDsa>> {
     let bytes = read_hex_file(path)?;
     slh_dsa::SigningKey::<anchor::AnchorSlhDsa>::try_from(bytes.as_slice())
@@ -1917,7 +2037,10 @@ fn log_sth(nsec: SigningKeyArgs, input: &PathBuf, timestamp: Option<u64>) -> Res
         Some(ts) => ts,
         None => u64::try_from(now_secs()).context("system clock before epoch")?,
     };
-    let sth = SignedTreeHead::sign(tree.tree_size(), tree.root(), ts, &keys);
+    let mut sth = SignedTreeHead::sign(tree.tree_size(), tree.root(), ts, &keys);
+    if let Some(pk) = pqc_signing_key() {
+        sth = sth.with_pqc(&pk);
+    }
     let json = serde_json::to_string_pretty(&sth)?;
     println!("{json}");
     Ok(())
@@ -1927,8 +2050,15 @@ fn log_sth_verify(input: &PathBuf, pubkey: &str) -> Result<()> {
     let sth: SignedTreeHead =
         serde_json::from_str(&std::fs::read_to_string(input)?).context("parse STH JSON")?;
     sth.verify(pubkey)?;
+    let hybrid = match pqc_verifying_key()? {
+        Some(vk) => {
+            sth.verify_pqc(&vk)?;
+            " + ML-DSA-65"
+        }
+        None => "",
+    };
     println!(
-        "OK: STH signature valid for pubkey {pubkey} (tree_size {}, root {})",
+        "OK: STH signature{hybrid} valid for pubkey {pubkey} (tree_size {}, root {})",
         sth.tree_size, sth.root
     );
     Ok(())
@@ -1966,7 +2096,7 @@ async fn rollup_daily(
 async fn run_local_demo(listen: &str) -> Result<()> {
     // Ephemeral local keys — never requires NOSTR_NSEC or production secrets.
     let keys = nostr::Keys::generate();
-    let publisher = BusPublisher::new(BusPublisherConfig {
+    let publisher = new_publisher(BusPublisherConfig {
         relay_url: "memory://demo".into(),
         keys: keys.clone(),
     });
@@ -2007,7 +2137,7 @@ async fn run_local_demo(listen: &str) -> Result<()> {
 async fn run_iac_smoke(relay: &str, nsec: SigningKeyArgs, registry_path: &PathBuf) -> Result<()> {
     let keys = load_keys(nsec)?;
     let registry = ChannelRegistry::load(registry_path)?;
-    let publisher = BusPublisher::new(BusPublisherConfig {
+    let publisher = new_publisher(BusPublisherConfig {
         relay_url: relay.to_string(),
         keys: keys.clone(),
     });
@@ -2096,6 +2226,7 @@ fn demo_iac(keys: &nostr::Keys, now: i64) -> IntentAuthorizationCredential {
         valid_until: now + Duration::minutes(5).num_seconds(),
         parent_cp_hash: "0".repeat(64),
         signature: None,
+        pqc_signature: None,
     };
     iac.sign(keys).expect("demo IAC sign");
     iac

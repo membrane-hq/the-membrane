@@ -36,6 +36,21 @@ pub fn verify_membrane_event_signature(
         .map_err(|_| anyhow::anyhow!("signature does not verify"))
 }
 
+/// Verify the ML-DSA-65 component of an event against the operator's bound
+/// PQC key. Fails if the event carries no PQC signature.
+pub fn verify_membrane_event_pqc(
+    event: &MembraneEvent,
+    pqc_key: &ml_dsa::VerifyingKey<ml_dsa::MlDsa65>,
+) -> Result<()> {
+    let sig = event
+        .pqc_signature
+        .as_deref()
+        .context("event has no ML-DSA-65 signature")?;
+    let digest: [u8; 32] = Sha256::digest(&event.canonical_bytes()?).into();
+    crate::signature::pqc_verify_hex(&digest, pqc_key, sig)
+        .map_err(|e| anyhow::anyhow!("ML-DSA-65 signature does not verify: {e}"))
+}
+
 pub fn membrane_kind_for(event_type: EventType) -> u16 {
     match event_type {
         EventType::AlertDegraded | EventType::ActionBlocked => KIND_ALERT,
@@ -55,6 +70,9 @@ pub struct BusPublisher {
     /// for relay-backed publishers; lets tests and offline runs inspect
     /// what the local bus accepted.
     retained_local: std::sync::Mutex<Vec<Event>>,
+    /// Operator ML-DSA-65 key. When set, every event carries a second,
+    /// post-quantum signature over the same digest as the Schnorr one.
+    pqc_key: Option<std::sync::Arc<ml_dsa::SigningKey<ml_dsa::MlDsa65>>>,
 }
 
 impl BusPublisher {
@@ -62,7 +80,18 @@ impl BusPublisher {
         Self {
             config,
             retained_local: std::sync::Mutex::new(Vec::new()),
+            pqc_key: None,
         }
+    }
+
+    /// Hybrid-sign every published event (Schnorr + ML-DSA-65).
+    pub fn with_pqc_key(mut self, key: ml_dsa::SigningKey<ml_dsa::MlDsa65>) -> Self {
+        self.pqc_key = Some(std::sync::Arc::new(key));
+        self
+    }
+
+    pub fn has_pqc_key(&self) -> bool {
+        self.pqc_key.is_some()
     }
 
     /// Events signed on a local in-memory bus (`memory://` or `local://`),
@@ -137,6 +166,10 @@ impl BusPublisher {
         let message = Message::from_digest(digest);
         let sig = self.config.keys.sign_schnorr(&message);
         event.signature = Some(hex::encode(sig.serialize()));
+        event.pqc_signature = self
+            .pqc_key
+            .as_ref()
+            .map(|k| crate::signature::pqc_sign_hex(&digest, k));
         Ok(())
     }
 
@@ -441,5 +474,51 @@ mod tests {
         publisher.sign_membrane_event(&mut event).unwrap();
         let nostr = publisher.to_nostr_event(&event, None).unwrap();
         assert_eq!(nostr.kind, Kind::Custom(KIND_MEMBRANE));
+    }
+
+    #[test]
+    fn hybrid_publisher_signs_both_and_classical_publisher_does_not() {
+        let keys = Keys::generate();
+        let (sk, vk) = crate::signature::generate_ml_dsa_keypair();
+        let mk = || {
+            MembraneEvent::new(
+                EventType::CpLiveness,
+                keys.public_key().to_hex(),
+                "00".repeat(32),
+                100,
+                crate::session::alert_degraded_payload("x", "s", None, 300),
+            )
+        };
+        let classical = BusPublisher::new(BusPublisherConfig {
+            relay_url: "memory://c".into(),
+            keys: keys.clone(),
+        });
+        let mut e = mk();
+        classical.sign_membrane_event(&mut e).unwrap();
+        assert!(e.pqc_signature.is_none());
+        assert!(verify_membrane_event_pqc(&e, &vk).is_err());
+
+        let hybrid = BusPublisher::new(BusPublisherConfig {
+            relay_url: "memory://h".into(),
+            keys: keys.clone(),
+        })
+        .with_pqc_key(sk);
+        let mut e = mk();
+        hybrid.sign_membrane_event(&mut e).unwrap();
+        // Schnorr verification is untouched; PQC verifies too.
+        verify_membrane_event_signature(&e, &keys.public_key().to_hex()).unwrap();
+        verify_membrane_event_pqc(&e, &vk).unwrap();
+        // Tampering the payload breaks both.
+        let mut t = e.clone();
+        t.timestamp += 1;
+        assert!(verify_membrane_event_signature(&t, &keys.public_key().to_hex()).is_err());
+        assert!(verify_membrane_event_pqc(&t, &vk).is_err());
+        // JSON round trip keeps the second signature; old JSON still parses.
+        let j = serde_json::to_string(&e).unwrap();
+        let back: MembraneEvent = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.pqc_signature, e.pqc_signature);
+        let mut c = mk();
+        classical.sign_membrane_event(&mut c).unwrap();
+        assert!(!serde_json::to_string(&c).unwrap().contains("pqc_signature"));
     }
 }

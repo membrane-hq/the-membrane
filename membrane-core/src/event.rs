@@ -94,6 +94,11 @@ pub struct MembraneEvent {
     pub payload: MembranePayload,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// Optional ML-DSA-65 signature (hex) over the same digest as
+    /// `signature`. Outside the signable view, like `signature`. Absent on
+    /// classical-only and legacy events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +128,7 @@ impl MembraneEvent {
             timestamp,
             payload,
             signature: None,
+            pqc_signature: None,
         }
     }
 

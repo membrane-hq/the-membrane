@@ -353,6 +353,9 @@ pub struct SignedTreeHead {
     pub timestamp: u64,
     /// Hex-encoded 64-byte Schnorr signature over [`sth_message`].
     pub signature: String,
+    /// Optional ML-DSA-65 signature (hex) over the same message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_signature: Option<String>,
 }
 
 impl SignedTreeHead {
@@ -365,7 +368,32 @@ impl SignedTreeHead {
             root: hex::encode(root),
             timestamp,
             signature: hex::encode(sig.serialize()),
+            pqc_signature: None,
         }
+    }
+
+    /// Add the ML-DSA-65 signature over the same message.
+    pub fn with_pqc(mut self, key: &ml_dsa::SigningKey<ml_dsa::MlDsa65>) -> Self {
+        let message = sth_message(
+            self.tree_size,
+            &self.root_bytes().expect("root set by sign"),
+            self.timestamp,
+        );
+        self.pqc_signature = Some(crate::signature::pqc_sign_hex(&message, key));
+        self
+    }
+
+    /// Verify the ML-DSA-65 component against the operator's bound key.
+    pub fn verify_pqc(
+        &self,
+        key: &ml_dsa::VerifyingKey<ml_dsa::MlDsa65>,
+    ) -> Result<(), LogTreeError> {
+        let sig = self
+            .pqc_signature
+            .as_deref()
+            .ok_or(LogTreeError::InvalidSignature)?;
+        crate::signature::pqc_verify_hex(&self.message()?, key, sig)
+            .map_err(|_| LogTreeError::InvalidSignature)
     }
 
     pub fn root_bytes(&self) -> Result<[u8; 32], LogTreeError> {
@@ -536,7 +564,8 @@ mod tests {
     /// differ, unlike the set commitment tree.
     #[test]
     fn root_commits_to_count() {
-        let three = OrderedLogTree::new(entries(3));
+        let three =
+            OrderedLogTree::new((0..3).map(|i| format!("entry-{i}").into_bytes()).collect());
         let mut four_entries = entries(3);
         four_entries.push(four_entries[2].clone());
         let four = OrderedLogTree::new(four_entries);
@@ -548,7 +577,8 @@ mod tests {
     /// The root commits to append order.
     #[test]
     fn root_commits_to_order() {
-        let forward = OrderedLogTree::new(entries(3));
+        let forward =
+            OrderedLogTree::new((0..3).map(|i| format!("entry-{i}").into_bytes()).collect());
         let mut swapped = entries(3);
         swapped.swap(0, 2);
         let backward = OrderedLogTree::new(swapped);
@@ -702,5 +732,20 @@ mod property_tests {
             let as_node = node_hash(&leaf, &leaf);
             prop_assert_ne!(leaf, as_node);
         }
+    }
+
+    #[test]
+    fn sth_pqc_signature_verifies_and_rejects_tamper() {
+        let keys = nostr::Keys::generate();
+        let (sk, vk) = crate::signature::generate_ml_dsa_keypair();
+        let tree = OrderedLogTree::new((0..3).map(|i| format!("entry-{i}").into_bytes()).collect());
+        let sth = SignedTreeHead::sign(tree.tree_size(), tree.root(), 1000, &keys);
+        assert!(sth.verify_pqc(&vk).is_err(), "no pqc component yet");
+        let sth = sth.with_pqc(&sk);
+        sth.verify(&keys.public_key().to_hex()).unwrap();
+        sth.verify_pqc(&vk).unwrap();
+        let mut tampered = sth.clone();
+        tampered.timestamp += 1;
+        assert!(tampered.verify_pqc(&vk).is_err());
     }
 }

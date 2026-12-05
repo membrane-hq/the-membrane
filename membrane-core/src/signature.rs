@@ -186,6 +186,94 @@ fn verify_ml_dsa(
         .map_err(|_| HybridVerifyError::InvalidPqc)
 }
 
+/// Sign `digest` with ML-DSA-65; hex-encoded signature bytes.
+pub fn pqc_sign_hex(digest: &[u8; 32], key: &ml_dsa::SigningKey<ml_dsa::MlDsa65>) -> String {
+    ml_dsa_component(digest, key).signature
+}
+
+/// Verify a hex-encoded ML-DSA-65 signature over `digest`.
+pub fn pqc_verify_hex(
+    digest: &[u8; 32],
+    key: &ml_dsa::VerifyingKey<ml_dsa::MlDsa65>,
+    signature_hex: &str,
+) -> Result<(), HybridVerifyError> {
+    verify_ml_dsa(digest, key, signature_hex)
+}
+
+/// Decode an ML-DSA-65 verifying key from hex.
+pub fn ml_dsa_verifying_key_from_hex(
+    hex_str: &str,
+) -> Result<ml_dsa::VerifyingKey<ml_dsa::MlDsa65>, HybridVerifyError> {
+    let bytes = hex::decode(hex_str.trim())
+        .map_err(|e| HybridVerifyError::InvalidPqcEncoding(e.to_string()))?;
+    let encoded = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa65>::try_from(&bytes[..])
+        .map_err(|e| HybridVerifyError::InvalidPqcEncoding(format!("{e:?}")))?;
+    Ok(ml_dsa::VerifyingKey::<ml_dsa::MlDsa65>::decode(&encoded))
+}
+
+/// Rebuild an ML-DSA-65 signing key from the 32-byte seed hex that
+/// `membrane keygen pqc --scheme ml-dsa-65` writes.
+pub fn ml_dsa_signing_key_from_seed_hex(
+    hex_str: &str,
+) -> Result<ml_dsa::SigningKey<ml_dsa::MlDsa65>, HybridVerifyError> {
+    let bytes = hex::decode(hex_str.trim())
+        .map_err(|e| HybridVerifyError::InvalidPqcEncoding(e.to_string()))?;
+    let seed = ml_dsa::Seed::try_from(&bytes[..])
+        .map_err(|_| HybridVerifyError::InvalidPqcEncoding("seed must be 32 bytes".into()))?;
+    Ok(ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed))
+}
+
+/// Binds an operator's ML-DSA-65 key to its Schnorr identity. Both keys sign
+/// the same domain-separated digest, so neither key alone can rebind: an
+/// attacker holding only the Schnorr key cannot attach a PQC key of their own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorKeyBundle {
+    pub version: String,
+    pub schnorr_pubkey: String,
+    pub ml_dsa_pubkey: String,
+    pub schnorr_signature: String,
+    pub ml_dsa_signature: String,
+}
+
+pub const OPERATOR_BUNDLE_VERSION: &str = "membrane-operator-key-bundle/v1";
+
+fn bundle_digest(schnorr_pubkey: &str, ml_dsa_pubkey: &str) -> [u8; 32] {
+    artifact_digest(
+        format!("{OPERATOR_BUNDLE_VERSION}|{schnorr_pubkey}|{ml_dsa_pubkey}").as_bytes(),
+    )
+}
+
+impl OperatorKeyBundle {
+    pub fn create(keys: &nostr::Keys, pqc_key: &ml_dsa::SigningKey<ml_dsa::MlDsa65>) -> Self {
+        use ml_dsa::{KeyExport, Keypair};
+        let schnorr_pubkey = keys.public_key().to_hex();
+        let ml_dsa_pubkey = hex::encode(pqc_key.verifying_key().to_bytes().as_slice());
+        let d = bundle_digest(&schnorr_pubkey, &ml_dsa_pubkey);
+        Self {
+            version: OPERATOR_BUNDLE_VERSION.into(),
+            schnorr_signature: schnorr_component(&d, keys).signature,
+            ml_dsa_signature: pqc_sign_hex(&d, pqc_key),
+            schnorr_pubkey,
+            ml_dsa_pubkey,
+        }
+    }
+
+    /// Both signatures must verify under the keys the bundle names. Callers
+    /// compare `schnorr_pubkey` to the operator key they already trust.
+    pub fn verify(&self) -> Result<ml_dsa::VerifyingKey<ml_dsa::MlDsa65>, HybridVerifyError> {
+        if self.version != OPERATOR_BUNDLE_VERSION {
+            return Err(HybridVerifyError::InvalidPqcEncoding(
+                "unknown bundle version".into(),
+            ));
+        }
+        let d = bundle_digest(&self.schnorr_pubkey, &self.ml_dsa_pubkey);
+        verify_schnorr(&d, &self.schnorr_pubkey, &self.schnorr_signature)?;
+        let vk = ml_dsa_verifying_key_from_hex(&self.ml_dsa_pubkey)?;
+        verify_ml_dsa(&d, &vk, &self.ml_dsa_signature)?;
+        Ok(vk)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +340,40 @@ mod tests {
                 .unwrap();
         let back: HybridSignature = serde_json::from_str(&json).unwrap();
         assert_eq!(back.components.len(), 1);
+    }
+
+    #[test]
+    fn operator_bundle_binds_both_keys() {
+        let keys = Keys::generate();
+        let (sk, vk) = generate_ml_dsa_keypair();
+        let bundle = OperatorKeyBundle::create(&keys, &sk);
+        let got = bundle.verify().unwrap();
+        assert_eq!(got.encode(), vk.encode());
+
+        // Attacker with only the Schnorr key swaps in their own PQC key.
+        let (sk2, _) = generate_ml_dsa_keypair();
+        let evil = OperatorKeyBundle::create(&keys, &sk2);
+        let mut forged = bundle.clone();
+        forged.ml_dsa_pubkey = evil.ml_dsa_pubkey.clone();
+        assert!(forged.verify().is_err());
+        // Mixed: evil PQC key signing, original Schnorr signature.
+        forged.ml_dsa_signature = evil.ml_dsa_signature.clone();
+        assert!(forged.verify().is_err());
+        // Different Schnorr identity claimed.
+        let mut other = bundle.clone();
+        other.schnorr_pubkey = Keys::generate().public_key().to_hex();
+        assert!(other.verify().is_err());
+    }
+
+    #[test]
+    fn seed_and_pubkey_hex_round_trip() {
+        use ml_dsa::KeyExport;
+        let (sk, vk) = generate_ml_dsa_keypair();
+        let sk2 = ml_dsa_signing_key_from_seed_hex(&hex::encode(sk.to_bytes().as_slice())).unwrap();
+        let vk2 = ml_dsa_verifying_key_from_hex(&hex::encode(vk.to_bytes().as_slice())).unwrap();
+        let d = digest(9);
+        pqc_verify_hex(&d, &vk2, &pqc_sign_hex(&d, &sk2)).unwrap();
+        assert!(ml_dsa_signing_key_from_seed_hex("zz").is_err());
+        assert!(ml_dsa_verifying_key_from_hex("00").is_err());
     }
 }
