@@ -2,6 +2,7 @@ pub mod anchor;
 pub mod bus;
 pub mod canonical;
 pub mod event;
+pub mod hybrid_policy;
 pub mod iac;
 pub mod log_tree;
 pub mod merkle;

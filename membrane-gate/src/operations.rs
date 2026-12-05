@@ -403,8 +403,7 @@ impl OperationJournal {
                     event,
                     bus_event_id,
                 } => {
-                    membrane_core::nostr_bus::verify_membrane_event_signature(&event, operator)
-                        .map_err(GateError::Bus)?;
+                    verify_operator_event(&event, operator).map_err(GateError::Bus)?;
                     if event.prev_cp_hash != recovered.chain.last_cp_hash {
                         return Err(failure("checkpoint chain discontinuity"));
                     }
@@ -473,8 +472,7 @@ impl OperationJournal {
         }
         for bus in events.iter().filter(|b| b.event.subject_pubkey == operator) {
             let event = &bus.event;
-            membrane_core::nostr_bus::verify_membrane_event_signature(event, operator)
-                .map_err(GateError::Bus)?;
+            verify_operator_event(event, operator).map_err(GateError::Bus)?;
             if is_cp_event(event.event_type) {
                 let hash = cp_hash_hex(event).map_err(GateError::Bus)?;
                 if known.contains(&hash) {
@@ -563,6 +561,33 @@ fn io_error(e: std::io::Error) -> GateError {
 }
 fn failure(e: impl std::fmt::Display) -> GateError {
     GateError::Connector(format!("journal failed closed: {e}"))
+}
+
+/// Event scope for the hybrid policy: router checkpoints carry `scope_id`,
+/// alert events carry the scope in their payload.
+fn event_scope(event: &membrane_core::event::MembraneEvent) -> Option<String> {
+    match &event.payload {
+        membrane_core::event::MembranePayload::Router(p) => p.scope_id.clone(),
+        other => membrane_core::session::alert_degraded_fields(other).1,
+    }
+}
+
+/// Verify an operator-signed event under the hybrid policy configured through
+/// `MEMBRANE_OPERATOR_BUNDLE`, `MEMBRANE_HYBRID_LEGACY_CUTOFF` and
+/// `MEMBRANE_HYBRID_REQUIRED_SCOPES`. With none set this is the classical
+/// Schnorr check. A bad configuration fails closed.
+pub(crate) fn verify_operator_event(
+    event: &membrane_core::event::MembraneEvent,
+    operator: &str,
+) -> anyhow::Result<membrane_core::hybrid_policy::Assurance> {
+    use membrane_core::hybrid_policy::HybridPolicy;
+    static POLICY: std::sync::OnceLock<std::result::Result<HybridPolicy, String>> =
+        std::sync::OnceLock::new();
+    let policy = POLICY
+        .get_or_init(|| HybridPolicy::from_env(operator).map_err(|e| format!("{e:#}")))
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("hybrid policy configuration: {e}"))?;
+    policy.verify_event(event, operator, event_scope(event).as_deref())
 }
 
 #[cfg(test)]

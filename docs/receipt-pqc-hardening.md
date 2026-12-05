@@ -131,3 +131,20 @@ outside the signable view, so classical verifiers are unaffected.
   by the library verifiers.
 
 Gate-side policy (legacy cutoff, required scopes) is a follow-up PR.
+
+### Verifier policy
+
+The gate verifies operator-signed events (journal recovery, bus replay,
+operator severs) through `HybridPolicy`. Configure it with:
+
+- `MEMBRANE_OPERATOR_BUNDLE`: path to the operator key bundle JSON. It must be
+  signed by the operator's Schnorr key. Without it the gate checks Schnorr only.
+- `MEMBRANE_HYBRID_LEGACY_CUTOFF`: unix seconds. Classical-only events stamped
+  at or after this fail.
+- `MEMBRANE_HYBRID_REQUIRED_SCOPES`: comma separated scopes that never accept a
+  classical-only event.
+
+Rules: hybrid events need both signatures to verify; a present ML-DSA signature
+is always checked once the bundle is loaded; classical-only events are
+`legacy` before the cutoff and rejected after it or in a required scope. A bad
+configuration fails closed. The policy is read once per process.

@@ -3,7 +3,7 @@
 //! web-attack screening layer.
 //!
 //! When an operator pins an edge issuer, every production route must carry a
-//! valid RS256, ES256 or EdDSA assertion from that issuer in addition to the signed IAC and
+//! valid RS256, ES256, ES384 or EdDSA assertion from that issuer in addition to the signed IAC and
 //! per-request caller proof. Two independent checks then hold: permission to
 //! reach the gate through the edge, then permission to perform the specific
 //! action. The gate performs only the second half itself; the first half is
