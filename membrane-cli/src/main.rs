@@ -2225,6 +2225,7 @@ fn demo_iac(keys: &nostr::Keys, now: i64) -> IntentAuthorizationCredential {
         forbidden_exports: vec!["cloud-telemetry".into(), "training-retention".into()],
         valid_until: now + Duration::minutes(5).num_seconds(),
         parent_cp_hash: "0".repeat(64),
+        parent: None,
         signature: None,
         pqc_signature: None,
     };

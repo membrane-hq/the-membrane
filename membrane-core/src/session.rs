@@ -10,6 +10,9 @@ pub const ALERT_REASON_SUBJECT_SEVER: &str = "subject_sever";
 pub const ALERT_REASON_DELTA_T_EXCEEDED: &str = "delta_t_exceeded";
 pub const ALERT_REASON_CANARY_TRIP: &str = "canary_trip";
 
+/// Cap on the delegation-lineage walk in [`SessionChainState::degraded_cause`].
+pub const MAX_SCOPE_LINEAGE_HOPS: usize = 16;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionChainState {
     pub last_cp_hash: String,
@@ -26,6 +29,11 @@ pub struct SessionChainState {
     pub scopes: BTreeMap<String, (u64, Option<i64>)>,
     /// Never forget a severed scope when another scope is degraded.
     pub degraded_scopes: BTreeMap<String, (String, i64)>,
+    /// Delegation lineage for cascading sever: child scope -> parent scope,
+    /// recorded when a delegated IAC is presented. Lineage comes from
+    /// gate-verified credential chains; a scope presented under two chains
+    /// keeps its first parent (first-write-wins).
+    pub scope_parents: BTreeMap<String, String>,
 }
 
 impl SessionChainState {
@@ -41,6 +49,7 @@ impl SessionChainState {
             degraded_reason: None,
             scopes: BTreeMap::new(),
             degraded_scopes: BTreeMap::new(),
+            scope_parents: BTreeMap::new(),
         }
     }
 
@@ -146,9 +155,44 @@ impl SessionChainState {
         self.last_router_cp_at.map(|ts| now.saturating_sub(ts))
     }
 
+    /// Record that `scope_id` was delegated from `parent_scope_id`, for
+    /// cascading sever. Self-links are ignored; the first parent recorded
+    /// for a scope wins.
+    pub fn record_scope_parent(&mut self, scope_id: &str, parent_scope_id: &str) {
+        if scope_id == parent_scope_id {
+            return;
+        }
+        self.scope_parents
+            .entry(scope_id.to_string())
+            .or_insert_with(|| parent_scope_id.to_string());
+    }
+
+    /// The severed scope that degrades `scope_id`, if any: the scope itself
+    /// or the nearest degraded ancestor up the delegation lineage. A lineage
+    /// cycle or an over-long chain reads as degraded (fail closed).
+    pub fn degraded_cause(&self, scope_id: &str) -> Option<(String, String)> {
+        let mut current = scope_id.to_string();
+        for _ in 0..MAX_SCOPE_LINEAGE_HOPS {
+            if let Some((reason, _)) = self.degraded_scopes.get(&current) {
+                return Some((current, reason.clone()));
+            }
+            if self.degraded_scope_id.as_deref() == Some(current.as_str()) {
+                let reason = self
+                    .degraded_reason
+                    .clone()
+                    .unwrap_or_else(|| "degraded".to_string());
+                return Some((current, reason));
+            }
+            match self.scope_parents.get(&current) {
+                Some(parent) if parent != &current => current = parent.clone(),
+                _ => return None,
+            }
+        }
+        Some((scope_id.to_string(), "scope_lineage_cycle".to_string()))
+    }
+
     pub fn is_scope_degraded(&self, scope_id: &str) -> bool {
-        self.degraded_scopes.contains_key(scope_id)
-            || self.degraded_scope_id.as_deref() == Some(scope_id)
+        self.degraded_cause(scope_id).is_some()
     }
 
     pub fn scope_router_cp_age_secs(&self, scope_id: &str, now: i64) -> Option<i64> {
@@ -372,5 +416,47 @@ mod tests {
         state.mark_degraded("old-scope", ALERT_REASON_SUBJECT_SEVER, 100);
         state.clear_degraded_for_scope("old-scope");
         assert!(!state.is_scope_degraded("old-scope"));
+    }
+
+    #[test]
+    fn sever_cascades_down_the_delegation_lineage() {
+        let mut state = SessionChainState::genesis();
+        state.record_scope_parent("child", "parent");
+        state.record_scope_parent("grandchild", "child");
+        state.mark_degraded("parent", ALERT_REASON_SUBJECT_SEVER, 100);
+        // Every descendant is degraded, with the severed ancestor named.
+        assert!(state.is_scope_degraded("child"));
+        assert!(state.is_scope_degraded("grandchild"));
+        assert_eq!(
+            state.degraded_cause("grandchild"),
+            Some(("parent".to_string(), ALERT_REASON_SUBJECT_SEVER.to_string()))
+        );
+        // No reverse cascade: severing the child leaves the parent live.
+        let mut state = SessionChainState::genesis();
+        state.record_scope_parent("child", "parent");
+        state.mark_degraded("child", ALERT_REASON_SUBJECT_SEVER, 100);
+        assert!(!state.is_scope_degraded("parent"));
+        assert!(state.is_scope_degraded("child"));
+        // An unrelated scope and an unknown lineage are unaffected.
+        assert!(!state.is_scope_degraded("sibling"));
+        // Self-links are ignored, first record wins.
+        state.record_scope_parent("child", "child");
+        state.record_scope_parent("child", "other");
+        assert_eq!(
+            state.scope_parents.get("child").map(String::as_str),
+            Some("parent")
+        );
+    }
+
+    #[test]
+    fn lineage_cycle_reads_as_degraded_fail_closed() {
+        let mut state = SessionChainState::genesis();
+        state.record_scope_parent("a", "b");
+        state.record_scope_parent("b", "a");
+        assert!(state.is_scope_degraded("a"));
+        assert_eq!(
+            state.degraded_cause("a"),
+            Some(("a".to_string(), "scope_lineage_cycle".to_string()))
+        );
     }
 }

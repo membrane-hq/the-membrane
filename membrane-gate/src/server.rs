@@ -369,7 +369,10 @@ async fn hold_or_resume(
     };
     // The hold is bound to the IAC and the exact policy in force right now, so
     // a re-issued IAC or a policy change invalidates it.
-    let snapshot = match state.gate.policy_snapshot(caller) {
+    let snapshot = match state
+        .gate
+        .policy_snapshot(&crate::Gate::grant_identity_for(&iac, caller))
+    {
         Ok(snapshot) => snapshot,
         Err(e) => return fail(state, e),
     };
@@ -583,7 +586,10 @@ async fn hold_or_resume_deploy(
         record_denied_identity(state, &e, "deploy", Some(caller.to_string()));
         Some(gate_error_response(e))
     };
-    let snapshot = match state.gate.policy_snapshot(caller) {
+    let snapshot = match state
+        .gate
+        .policy_snapshot(&crate::Gate::grant_identity_for(&iac, caller))
+    {
         Ok(snapshot) => snapshot,
         Err(e) => return fail(state, e),
     };
@@ -928,7 +934,12 @@ async fn spend_chat(
             .and_then(|m| m.as_str())
             .ok_or_else(|| GateError::Registry("request has no model".into()))?;
         iac_scope = Some(iac.scope_id.clone());
-        let snapshot = state.gate.policy_snapshot(identity.as_deref().unwrap())?;
+        let snapshot = state
+            .gate
+            .policy_snapshot(&crate::Gate::grant_identity_for(
+                &iac,
+                identity.as_deref().unwrap(),
+            ))?;
         let grant = state
             .gate
             .authorize_spend_with_snapshot(&snapshot, &iac, model, now_secs())?;
@@ -1797,6 +1808,9 @@ async fn ensure_live_session(
             })?;
         }
     }
+    // Record the delegation lineage from the presented credential chain, so
+    // a sever on a parent scope cascades to every descendant on its next call.
+    record_delegation_lineage(chain, iac);
     // Check degraded before begin_scope — switching onto a severed scope must not clear it.
     if let Err(err) = state.gate.check_session_liveness(chain, &iac.scope_id, now) {
         if matches!(err, GateError::SessionDegraded(_, _)) {
@@ -1837,6 +1851,21 @@ async fn ensure_live_session(
     // A rejected anchor must not make the next identical retry look established.
     chain.begin_scope(&iac.scope_id);
     Ok(())
+}
+
+/// Record every parent link of a presented credential chain into the
+/// session's delegation lineage, for cascading sever.
+fn record_delegation_lineage(chain: &mut SessionChainState, iac: &IntentAuthorizationCredential) {
+    let mut link = Some(iac);
+    while let Some(current) = link {
+        match current.parent.as_deref() {
+            Some(parent) => {
+                chain.record_scope_parent(&current.scope_id, &parent.scope_id);
+                link = Some(parent);
+            }
+            None => link = None,
+        }
+    }
 }
 
 fn apply_operator_severs(
@@ -1989,6 +2018,7 @@ fn gate_error_response(err: GateError) -> Response {
         | GateError::GrantWindow(_)
         | GateError::NoValidIac(_)
         | GateError::InvalidIacSignature(_)
+        | GateError::Delegation(_)
         | GateError::CanaryTrip(_)
         | GateError::ChannelDenied(_)
         | GateError::ModelDenied(_)
@@ -4578,5 +4608,94 @@ mod tool_invoke_policy_tests {
                 .unwrap()
                 .is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod delegation_lineage_tests {
+    use super::*;
+    use membrane_core::ALERT_REASON_SUBJECT_SEVER;
+    use nostr::Keys;
+
+    fn signed_root(operator: &Keys, caller: &Keys, scope: &str) -> IntentAuthorizationCredential {
+        let mut iac = IntentAuthorizationCredential::new_session_with_tools(
+            scope,
+            "m",
+            "0".repeat(64),
+            4_102_444_800,
+            vec!["local-llm".into()],
+            vec![],
+            vec!["github.comment".into()],
+        );
+        iac.caller_pubkey = Some(caller.public_key().to_hex());
+        iac.sign(operator).unwrap();
+        iac
+    }
+
+    fn delegate(
+        parent: &IntentAuthorizationCredential,
+        parent_caller: &Keys,
+        child_caller: &Keys,
+        scope: &str,
+    ) -> IntentAuthorizationCredential {
+        let mut child = IntentAuthorizationCredential::new_delegated(
+            parent,
+            scope,
+            child_caller.public_key().to_hex(),
+            parent.permitted_channels.clone(),
+            parent.model_allowlist.clone(),
+            parent.tool_allowlist.clone(),
+            parent.forbidden_exports.clone(),
+            parent.valid_until,
+            "2".repeat(64),
+        )
+        .unwrap();
+        child.sign(parent_caller).unwrap();
+        child
+    }
+
+    #[test]
+    fn lineage_recording_covers_the_whole_chain_and_cascades_sever() {
+        let operator = Keys::generate();
+        let caller_a = Keys::generate();
+        let caller_b = Keys::generate();
+        let caller_c = Keys::generate();
+        let root = signed_root(&operator, &caller_a, "root-scope");
+        let child = delegate(&root, &caller_a, &caller_b, "child-scope");
+        let grandchild = delegate(&child, &caller_b, &caller_c, "grand-scope");
+
+        let mut chain = SessionChainState::genesis();
+        record_delegation_lineage(&mut chain, &grandchild);
+        assert_eq!(
+            chain.scope_parents.get("grand-scope").map(String::as_str),
+            Some("child-scope")
+        );
+        assert_eq!(
+            chain.scope_parents.get("child-scope").map(String::as_str),
+            Some("root-scope")
+        );
+        assert!(!chain.scope_parents.contains_key("root-scope"));
+
+        // Severing the parent scope degrades every descendant, but not the
+        // reverse: severing the leaf leaves its ancestors live.
+        chain.mark_degraded("root-scope", ALERT_REASON_SUBJECT_SEVER, 1);
+        assert!(chain.is_scope_degraded("root-scope"));
+        assert!(chain.is_scope_degraded("child-scope"));
+        assert!(chain.is_scope_degraded("grand-scope"));
+        let mut reverse = SessionChainState::genesis();
+        record_delegation_lineage(&mut reverse, &grandchild);
+        reverse.mark_degraded("grand-scope", ALERT_REASON_SUBJECT_SEVER, 1);
+        assert!(!reverse.is_scope_degraded("child-scope"));
+        assert!(!reverse.is_scope_degraded("root-scope"));
+    }
+
+    #[test]
+    fn lineage_recording_is_a_noop_for_operator_issued_credentials() {
+        let operator = Keys::generate();
+        let caller = Keys::generate();
+        let root = signed_root(&operator, &caller, "solo-scope");
+        let mut chain = SessionChainState::genesis();
+        record_delegation_lineage(&mut chain, &root);
+        assert!(chain.scope_parents.is_empty());
     }
 }

@@ -5,7 +5,7 @@ pub mod operations;
 pub mod policy;
 pub mod policy_snapshot;
 use membrane_core::event::{EventType, MembraneEvent, MembranePayload, RouterSessionPayload};
-use membrane_core::iac::IntentAuthorizationCredential;
+use membrane_core::iac::{DelegationError, IntentAuthorizationCredential, MAX_DELEGATION_DEPTH};
 use membrane_core::merkle::{Domain, MerkleTree};
 use membrane_core::nostr_bus::BusPublisher;
 use membrane_core::rollup::cp_hash_hex;
@@ -29,6 +29,8 @@ pub enum GateError {
     NoValidIac(String),
     #[error("invalid IAC signature: {0}")]
     InvalidIacSignature(String),
+    #[error("delegation invalid: {0}")]
+    Delegation(String),
     #[error("canary credential presented: {0}")]
     CanaryTrip(String),
     #[error("channel not permitted: {0}")]
@@ -257,11 +259,7 @@ impl Gate {
         now: i64,
     ) -> Result<(), GateError> {
         let iac = iac.ok_or_else(|| GateError::NoValidIac("missing IAC".into()))?;
-        iac.verify_signature(&self.iac_signer_pubkey)
-            .map_err(|e| GateError::InvalidIacSignature(e.to_string()))?;
-        if !iac.is_valid_at(now) {
-            return Err(GateError::NoValidIac("IAC expired".into()));
-        }
+        self.validate_delegation_chain(iac, now)?;
         if !iac.permits_channel("local-llm") {
             return Err(GateError::ChannelDenied(
                 "IAC does not permit local-llm".into(),
@@ -275,19 +273,61 @@ impl Gate {
         Ok(())
     }
 
+    /// Verify a possibly delegated credential chain: the root is signed by
+    /// the configured operator key; each delegated link is signed by its
+    /// parent's caller key, must strictly attenuate the parent, and must not
+    /// be expired. Chains longer than [`MAX_DELEGATION_DEPTH`] parent links
+    /// are rejected.
+    fn validate_delegation_chain(
+        &self,
+        iac: &IntentAuthorizationCredential,
+        now: i64,
+    ) -> Result<(), GateError> {
+        fn validate_link(
+            iac: &IntentAuthorizationCredential,
+            operator_pubkey: &str,
+            now: i64,
+            depth: usize,
+        ) -> Result<(), GateError> {
+            // depth counts parent links above this node: the presented
+            // credential is 0, the root of an 8-parent chain is 8.
+            if depth > MAX_DELEGATION_DEPTH {
+                return Err(GateError::Delegation(
+                    DelegationError::TooDeep(MAX_DELEGATION_DEPTH).to_string(),
+                ));
+            }
+            if !iac.is_valid_at(now) {
+                return Err(GateError::NoValidIac("IAC expired".into()));
+            }
+            match &iac.parent {
+                None => iac
+                    .verify_signature(operator_pubkey)
+                    .map_err(|e| GateError::InvalidIacSignature(e.to_string())),
+                Some(parent) => {
+                    let parent_caller = parent.caller_pubkey.as_deref().ok_or_else(|| {
+                        GateError::Delegation(DelegationError::UnboundParent.to_string())
+                    })?;
+                    iac.verify_signature(parent_caller)
+                        .map_err(|e| GateError::Delegation(e.to_string()))?;
+                    iac.check_attenuation(parent)
+                        .map_err(|e| GateError::Delegation(e.to_string()))?;
+                    validate_link(parent, operator_pubkey, now, depth + 1)
+                }
+            }
+        }
+        validate_link(iac, &self.iac_signer_pubkey, now, 0)
+    }
+
     pub fn check_session_liveness(
         &self,
         chain: &SessionChainState,
         scope_id: &str,
         now: i64,
     ) -> Result<(), GateError> {
-        if chain.is_scope_degraded(scope_id) {
-            let reason = chain
-                .degraded_scopes
-                .get(scope_id)
-                .map(|(reason, _)| reason.clone())
-                .or_else(|| chain.degraded_reason.clone())
-                .unwrap_or_else(|| "degraded".into());
+        if let Some((severed, mut reason)) = chain.degraded_cause(scope_id) {
+            if severed != scope_id {
+                reason = format!("{reason} (via severed ancestor {severed})");
+            }
             return Err(GateError::SessionDegraded(scope_id.to_string(), reason));
         }
         if chain
@@ -596,6 +636,31 @@ mod tests {
             .check_session_liveness(&chain, "scope-a", 200)
             .unwrap_err();
         assert!(matches!(err, GateError::SessionDegraded(_, _)));
+    }
+
+    #[test]
+    fn severed_ancestor_degrades_descendant_with_cascade_reason() {
+        let gate = test_gate(300);
+        let mut chain = SessionChainState::genesis();
+        chain.record_scope_parent("child", "parent");
+        chain.mark_degraded("parent", ALERT_REASON_SUBJECT_SEVER, 100);
+        let err = gate
+            .check_session_liveness(&chain, "child", 200)
+            .unwrap_err();
+        match err {
+            GateError::SessionDegraded(scope, reason) => {
+                assert_eq!(scope, "child");
+                assert!(reason.contains(ALERT_REASON_SUBJECT_SEVER));
+                assert!(reason.contains("via severed ancestor parent"));
+            }
+            other => panic!("expected SessionDegraded, got {other:?}"),
+        }
+        // A fresh scope with no degraded ancestor still passes.
+        let mut live = SessionChainState::genesis();
+        live.record_scope_parent("child", "parent");
+        live.active_scope_id = Some("child".into());
+        live.last_router_cp_at = Some(1_000);
+        gate.check_session_liveness(&live, "child", 1_200).unwrap();
     }
 
     #[test]

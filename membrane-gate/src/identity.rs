@@ -220,7 +220,7 @@ impl Gate {
             .map_err(|_| GateError::GrantWindow("system clock unavailable".into()))?;
         // One read of the registry serves the identity check and the spend
         // grant, so a registry install between the two cannot split them.
-        let snapshot = self.policy_snapshot(identity)?;
+        let snapshot = self.policy_snapshot(&Self::grant_identity_for(iac, identity))?;
         self.authorize_spend_with_snapshot(&snapshot, iac, model, now)
     }
     /// `authorize_spend` against an already-taken snapshot, so the caller can
@@ -277,7 +277,7 @@ impl Gate {
         now: i64,
         tool_pre_approved: bool,
     ) -> Result<(), GateError> {
-        let snapshot = self.policy_snapshot(identity)?;
+        let snapshot = self.policy_snapshot(&Self::grant_identity_for(iac, identity))?;
         self.authorize_deploy_with_snapshot(
             &snapshot,
             iac,
@@ -297,8 +297,25 @@ impl Gate {
         now: i64,
         tool_pre_approved: bool,
     ) -> Result<(), GateError> {
-        let snapshot = self.policy_snapshot(identity)?;
+        let snapshot = self.policy_snapshot(&Self::grant_identity_for(iac, identity))?;
         self.authorize_with_snapshot(&snapshot, iac, model, tool_repo, now, tool_pre_approved)
+    }
+
+    /// The identity whose registry grant authorizes a call under `iac`.
+    /// Operator-issued credentials keep the presented identity (which
+    /// `authenticate_caller` binds to the credential's caller key). For a
+    /// delegated chain the grant follows the caller bound at the
+    /// operator-signed root instead, so a delegated (child) caller needs no
+    /// registry identity of its own; the root caller's grant must carry the
+    /// child scope.
+    pub fn grant_identity_for(iac: &IntentAuthorizationCredential, identity: &str) -> String {
+        if iac.parent.is_none() {
+            return identity.to_string();
+        }
+        iac.root()
+            .caller_pubkey
+            .clone()
+            .unwrap_or_else(|| identity.to_string())
     }
 
     /// Every check `authorize_identity` makes, served from one snapshot: the
@@ -589,6 +606,108 @@ mod tests {
         assert!(g.authorize_identity(&id, &other_scope, "m", None).is_err());
         g.registry.identities.get_mut(&id).unwrap().revoked = true;
         assert!(g.authorize_identity(&id, &i, "m", None).is_err());
+    }
+    fn delegate(
+        parent: &IntentAuthorizationCredential,
+        parent_caller: &Keys,
+        child_caller: &Keys,
+        scope: &str,
+    ) -> IntentAuthorizationCredential {
+        let mut child = IntentAuthorizationCredential::new_delegated(
+            parent,
+            scope,
+            child_caller.public_key().to_hex(),
+            parent.permitted_channels.clone(),
+            parent.model_allowlist.clone(),
+            parent.tool_allowlist.clone(),
+            parent.forbidden_exports.clone(),
+            parent.valid_until,
+            "2".repeat(64),
+        )
+        .unwrap();
+        child.sign(parent_caller).unwrap();
+        child
+    }
+    #[test]
+    fn delegated_caller_authenticates_and_authorizes_under_root_grant() {
+        let (mut g, c, i) = fixture();
+        let child = Keys::generate();
+        let child_iac = delegate(&i, &c, &child, "s-child");
+        let id = auth(&g, &child_iac, &proof(&g, &child, &child_iac), 100).unwrap();
+        assert_eq!(id, child.public_key().to_hex());
+        // The child has no registry identity of its own: authorization runs
+        // under the root caller's grant, which must carry the child scope.
+        assert!(g.authorize_identity(&id, &child_iac, "m", None).is_err());
+        g.registry
+            .identities
+            .get_mut(&c.public_key().to_hex())
+            .unwrap()
+            .scopes
+            .push("s-child".into());
+        g.authorize_identity(&id, &child_iac, "m", Some(("github.comment", "a/b")))
+            .unwrap();
+    }
+    #[test]
+    fn root_revocation_cascades_to_delegated_callers() {
+        let (mut g, c, i) = fixture();
+        let child = Keys::generate();
+        let child_iac = delegate(&i, &c, &child, "s-child");
+        let id = child.public_key().to_hex();
+        let root = g
+            .registry
+            .identities
+            .get_mut(&c.public_key().to_hex())
+            .unwrap();
+        root.scopes.push("s-child".into());
+        root.revoked = true;
+        assert!(g.authorize_identity(&id, &child_iac, "m", None).is_err());
+    }
+    #[test]
+    fn delegation_wrong_signer_widening_and_expired_link_rejected() {
+        let (g, c, i) = fixture();
+        let child = Keys::generate();
+        // Signed by a stranger instead of the parent's caller key.
+        let mut bad = delegate(&i, &c, &child, "s-child");
+        bad.sign(&Keys::generate()).unwrap();
+        assert!(matches!(
+            g.validate_iac(Some(&bad), 100),
+            Err(GateError::Delegation(_))
+        ));
+        // Hand-built widening, correctly signed by the parent caller.
+        let mut wider = delegate(&i, &c, &child, "s-child");
+        wider.tool_allowlist.push("github.merge".into());
+        wider.sign(&c).unwrap();
+        assert!(matches!(
+            g.validate_iac(Some(&wider), 100),
+            Err(GateError::Delegation(_))
+        ));
+        // An expired link anywhere in the chain fails the whole chain.
+        let mut expired_parent = i.clone();
+        expired_parent.valid_until = 50;
+        expired_parent.sign(g.publisher().keys()).unwrap();
+        let child_of_expired = delegate(&expired_parent, &c, &child, "s-child");
+        assert!(matches!(
+            g.validate_iac(Some(&child_of_expired), 100),
+            Err(GateError::NoValidIac(_))
+        ));
+    }
+    #[test]
+    fn delegation_depth_cap_enforced() {
+        let (g, c, i) = fixture();
+        // An 8-link chain verifies; the 9th link exceeds the cap.
+        let mut parent = i.clone();
+        let mut signer = c.clone();
+        for n in 1..=8 {
+            let next = Keys::generate();
+            parent = delegate(&parent, &signer, &next, &format!("s-{n}"));
+            signer = next;
+        }
+        g.validate_iac(Some(&parent), 100).unwrap();
+        let over = delegate(&parent, &signer, &Keys::generate(), "s-9");
+        assert!(matches!(
+            g.validate_iac(Some(&over), 100),
+            Err(GateError::Delegation(_))
+        ));
     }
     #[test]
     fn live_registry_revocation_and_broken_registry_fail_closed() {
