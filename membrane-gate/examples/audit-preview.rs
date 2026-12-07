@@ -17,6 +17,8 @@ async fn main() -> anyhow::Result<()> {
         model_api_url: None,
         github_repo_allowlist: vec!["acme/pilot".into()],
         deploy_target_allowlist: vec![],
+        canary_scope_ids: vec![],
+        canary_caller_pubkeys: vec![],
         revision: 0,
     };
     let keys = nostr::Keys::generate();

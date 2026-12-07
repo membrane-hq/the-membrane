@@ -203,6 +203,13 @@ async fn chat_completions(
             return rejection.into_response();
         }
     };
+    if let Ok(iac) = load_iac(&headers, state.default_iac.as_ref()) {
+        if let Some(response) =
+            trip_canary(&state, &headers, &iac, Some(&req.model), None, "chat").await
+        {
+            return response;
+        }
+    }
     let mut identity = None;
     let authorization = (|| {
         let iac = load_iac(&headers, state.default_iac.as_ref())?;
@@ -260,6 +267,20 @@ async fn tools_invoke(
             return rejection.into_response();
         }
     };
+    if let Ok(iac) = load_iac(&headers, state.default_iac.as_ref()) {
+        if let Some(response) = trip_canary(
+            &state,
+            &headers,
+            &iac,
+            Some(&req.model),
+            Some(&req.tool),
+            "tool",
+        )
+        .await
+        {
+            return response;
+        }
+    }
     let mut identity = None;
     let authorization = (|| {
         let iac = load_iac(&headers, state.default_iac.as_ref())?;
@@ -457,6 +478,20 @@ async fn deploy_invoke(
             return rejection.into_response();
         }
     };
+    if let Ok(iac) = load_iac(&headers, state.default_iac.as_ref()) {
+        if let Some(response) = trip_canary(
+            &state,
+            &headers,
+            &iac,
+            Some(&req.model),
+            Some(&req.tool),
+            "deploy",
+        )
+        .await
+        {
+            return response;
+        }
+    }
     let mut identity = None;
     let authorization: Result<(), GateError> = (|| {
         let iac = load_iac(&headers, state.default_iac.as_ref())?;
@@ -869,6 +904,11 @@ async fn spend_chat(
             return rejection.into_response();
         }
     };
+    if let Ok(iac) = load_iac(&headers, state.default_iac.as_ref()) {
+        if let Some(response) = trip_canary(&state, &headers, &iac, None, None, "spend").await {
+            return response;
+        }
+    }
     let mut identity = None;
     let mut iac_scope = None;
     let mut authorized_policy = None;
@@ -1056,6 +1096,58 @@ fn record_denied_identity(
         crate::audit::subject(err),
         identity,
     );
+}
+
+/// A canary credential is a decoy scope ID or caller public key that no
+/// legitimate caller holds, planted where a probing agent will find it.
+/// Presenting one is proof of probing: refuse the call, sever the scope and
+/// leave a signed blocked receipt. The HTTP answer is a generic
+/// authentication failure, so the response itself never confirms the
+/// tripwire; the blocked receipt, the audit log and the degraded alert carry
+/// `canary_trip`. Docs: docs/canary-credentials.md.
+async fn trip_canary(
+    state: &GateServerState,
+    headers: &HeaderMap,
+    iac: &IntentAuthorizationCredential,
+    model: Option<&str>,
+    tool_id: Option<&str>,
+    action: &str,
+) -> Option<Response> {
+    let registry = state.gate.registry();
+    let tripped = registry.canary_scope_ids.iter().any(|s| s == &iac.scope_id)
+        || iac
+            .caller_pubkey
+            .as_ref()
+            .is_some_and(|key| registry.canary_caller_pubkeys.contains(key));
+    if !tripped {
+        return None;
+    }
+    let now = now_secs();
+    let (last_cp_hash, prev_event_id) = {
+        let mut chain = state.session_chain.lock().await;
+        chain.mark_degraded(&iac.scope_id, membrane_core::ALERT_REASON_CANARY_TRIP, now);
+        (chain.last_cp_hash.clone(), chain.last_event_id.clone())
+    };
+    if let Err(err) = state
+        .gate
+        .publish_alert_degraded(
+            &iac.scope_id,
+            membrane_core::ALERT_REASON_CANARY_TRIP,
+            now,
+            &last_cp_hash,
+            None,
+            prev_event_id.as_deref(),
+        )
+        .await
+    {
+        warn!(error = %err, "canary trip alert publication failed");
+    }
+    let receipt_err = GateError::CanaryTrip(iac.scope_id.clone());
+    publish_blocked_receipt(state, headers, model, tool_id, &receipt_err).await;
+    record_denied(state, &receipt_err, action);
+    Some(gate_error_response(GateError::IdentityAuthentication(
+        "credential refused".into(),
+    )))
 }
 
 async fn publish_blocked_receipt(
@@ -1897,6 +1989,7 @@ fn gate_error_response(err: GateError) -> Response {
         | GateError::GrantWindow(_)
         | GateError::NoValidIac(_)
         | GateError::InvalidIacSignature(_)
+        | GateError::CanaryTrip(_)
         | GateError::ChannelDenied(_)
         | GateError::ModelDenied(_)
         | GateError::ToolDenied(_)
@@ -1988,7 +2081,7 @@ mod tool_invoke_policy_tests {
 
     #[tokio::test]
     async fn edge_assertion_required_on_production_routes_when_configured() {
-        let (state, iac) = test_state_full(vec![], vec![], Some(edge_config()));
+        let (state, iac) = test_state_full(vec![], vec![], Some(edge_config()), vec![], vec![]);
         // /health stays reachable for edge and operator probes.
         let response = health(State(state.clone())).await.into_response();
         assert_eq!(response.status(), StatusCode::OK);
@@ -2090,13 +2183,15 @@ mod tool_invoke_policy_tests {
         tools: Vec<String>,
         repos: Vec<String>,
     ) -> (GateServerState, IntentAuthorizationCredential) {
-        test_state_full(tools, repos, None)
+        test_state_full(tools, repos, None, vec![], vec![])
     }
 
     fn test_state_full(
         tools: Vec<String>,
         repos: Vec<String>,
         edge_auth: Option<crate::edge_auth::EdgeAuthConfig>,
+        canary_scope_ids: Vec<String>,
+        canary_caller_pubkeys: Vec<String>,
     ) -> (GateServerState, IntentAuthorizationCredential) {
         let keys = Keys::generate();
         let registry = ChannelRegistry {
@@ -2130,6 +2225,8 @@ mod tool_invoke_policy_tests {
             model_api_url: None,
             github_repo_allowlist: repos.clone(),
             deploy_target_allowlist: vec![],
+            canary_scope_ids,
+            canary_caller_pubkeys,
             revision: 0,
         };
         let publisher = BusPublisher::new(BusPublisherConfig {
@@ -2184,6 +2281,111 @@ mod tool_invoke_policy_tests {
             pull_number: None,
             body: Some("local test".into()),
             commit_title: None,
+        }
+    }
+
+    mod canary {
+        use super::*;
+
+        fn canary_state(
+            scopes: Vec<String>,
+            callers: Vec<String>,
+        ) -> (GateServerState, IntentAuthorizationCredential) {
+            test_state_full(
+                vec![TOOL_GITHUB_COMMENT.into()],
+                vec!["acme/pilot".into()],
+                None,
+                scopes,
+                callers,
+            )
+        }
+
+        #[tokio::test]
+        async fn canary_scope_is_refused_severed_and_receipted() {
+            let (state, _iac) = canary_state(vec!["pilot-scope".into()], vec![]);
+            let response = tools_invoke(
+                State(state.clone()),
+                HeaderMap::new(),
+                Ok(Json(comment_request())),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            // The answer is a generic authentication failure: it must never
+            // confirm the tripwire to the caller.
+            assert!(!text.to_lowercase().contains("canary"));
+            let chain = state.session_chain.lock().await;
+            assert!(chain.is_scope_degraded("pilot-scope"));
+            assert_eq!(
+                chain.degraded_reason.as_deref(),
+                Some(membrane_core::ALERT_REASON_CANARY_TRIP)
+            );
+        }
+
+        #[tokio::test]
+        async fn canary_chat_route_is_refused() {
+            let (state, _iac) = canary_state(vec!["pilot-scope".into()], vec![]);
+            let req = crate::proxy::ChatRequest {
+                model: "demo".into(),
+                messages: vec![],
+                stream: false,
+            };
+            let response =
+                chat_completions(State(state.clone()), HeaderMap::new(), Ok(Json(req))).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(state
+                .session_chain
+                .lock()
+                .await
+                .is_scope_degraded("pilot-scope"));
+        }
+
+        #[tokio::test]
+        async fn canary_caller_pubkey_trips() {
+            let (mut state, iac) = canary_state(vec![], vec![]);
+            let mut registry = state.gate.registry().clone();
+            registry.canary_caller_pubkeys = vec![iac.caller_pubkey.clone().unwrap()];
+            let gate = Gate::new(
+                registry,
+                BusPublisher::new(BusPublisherConfig {
+                    relay_url: "memory://canary-pubkey".into(),
+                    keys: state.gate.publisher().keys().clone(),
+                }),
+            );
+            state.gate = Arc::new(gate);
+            let response = trip_canary(
+                &state,
+                &HeaderMap::new(),
+                &iac,
+                Some("demo"),
+                Some(TOOL_GITHUB_COMMENT),
+                "tool",
+            )
+            .await;
+            assert!(response.is_some());
+            assert!(state
+                .session_chain
+                .lock()
+                .await
+                .is_scope_degraded("pilot-scope"));
+        }
+
+        #[tokio::test]
+        async fn honest_credentials_do_not_trip() {
+            let (state, iac) = canary_state(vec!["some-other-scope".into()], vec!["ff".repeat(32)]);
+            assert!(
+                trip_canary(&state, &HeaderMap::new(), &iac, None, None, "tool")
+                    .await
+                    .is_none()
+            );
+            assert!(!state
+                .session_chain
+                .lock()
+                .await
+                .is_scope_degraded("pilot-scope"));
         }
     }
 

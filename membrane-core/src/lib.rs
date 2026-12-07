@@ -41,7 +41,7 @@ pub use rollup::{
 };
 pub use rollup::{cp_hash_hex, is_cp_event, last_cp_hash_from_events, GENESIS_CP_HASH};
 pub use session::{
-    alert_degraded_fields, alert_degraded_payload, SessionChainState,
+    alert_degraded_fields, alert_degraded_payload, SessionChainState, ALERT_REASON_CANARY_TRIP,
     ALERT_REASON_DELTA_T_EXCEEDED, ALERT_REASON_SUBJECT_SEVER,
 };
 pub use siem::{

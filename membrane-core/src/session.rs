@@ -8,6 +8,7 @@ use crate::rollup::{cp_hash_hex, is_cp_event, GENESIS_CP_HASH};
 /// Reasons carried in `membrane.alert.degraded` generic payloads.
 pub const ALERT_REASON_SUBJECT_SEVER: &str = "subject_sever";
 pub const ALERT_REASON_DELTA_T_EXCEEDED: &str = "delta_t_exceeded";
+pub const ALERT_REASON_CANARY_TRIP: &str = "canary_trip";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionChainState {

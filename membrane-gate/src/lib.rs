@@ -29,6 +29,8 @@ pub enum GateError {
     NoValidIac(String),
     #[error("invalid IAC signature: {0}")]
     InvalidIacSignature(String),
+    #[error("canary credential presented: {0}")]
+    CanaryTrip(String),
     #[error("channel not permitted: {0}")]
     ChannelDenied(String),
     #[error("model not in allowlist: {0}")]
@@ -83,6 +85,15 @@ pub struct ChannelRegistry {
     /// Approval gates. Absent means out-of-scope tool calls are blocked, never held.
     #[serde(default)]
     pub approval: Option<approval::ApprovalPolicy>,
+    /// Canary credentials: decoy scope IDs that no legitimate caller holds.
+    /// Presenting one is proof of probing: the gate refuses the call, writes
+    /// a blocked receipt and severs the scope (docs/canary-credentials.md).
+    #[serde(default)]
+    pub canary_scope_ids: Vec<String>,
+    /// Decoy caller public keys, same tripwire semantics as
+    /// `canary_scope_ids`.
+    #[serde(default)]
+    pub canary_caller_pubkeys: Vec<String>,
     /// Monotonic policy generation. Every accepted write to the live registry
     /// must carry a revision greater than the last one the gate accepted;
     /// anything else is refused, so a restored earlier file can never read as
@@ -565,6 +576,8 @@ mod tests {
             model_api_url: None,
             github_repo_allowlist: vec![],
             deploy_target_allowlist: vec![],
+            canary_scope_ids: vec![],
+            canary_caller_pubkeys: vec![],
             revision: 0,
         };
         let publisher = BusPublisher::new(BusPublisherConfig {
@@ -630,6 +643,8 @@ mod tests {
             model_api_url: None,
             github_repo_allowlist: vec!["acme/pilot".into()],
             deploy_target_allowlist: vec![],
+            canary_scope_ids: vec![],
+            canary_caller_pubkeys: vec![],
             revision: 0,
         };
         let publisher = BusPublisher::new(BusPublisherConfig {
