@@ -147,6 +147,7 @@ pub fn rule(err: &GateError) -> &'static str {
         GateError::GrantWindow(_) => "grant_window",
         GateError::NoValidIac(_) => "iac_validity",
         GateError::InvalidIacSignature(_) => "iac_signature",
+        GateError::Delegation(_) => "delegation_invalid",
         GateError::CanaryTrip(_) => "canary_trip",
         GateError::ChannelDenied(_) => "channel_allowlist",
         GateError::ModelDenied(_) => "model_allowlist",

@@ -2,6 +2,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DelegationError {
+    #[error("delegation widens the parent: {0}")]
+    Widened(String),
+    #[error("an IAC without a caller binding cannot delegate")]
+    UnboundParent,
+    #[error("delegation chain exceeds {0} links")]
+    TooDeep(usize),
+}
+
+/// Longest delegation chain the gate verifies, counting parent links.
+pub const MAX_DELEGATION_DEPTH: usize = 8;
+
 #[derive(Debug, Error)]
 pub enum IacVerifyError {
     #[error("IAC missing signature")]
@@ -36,6 +49,13 @@ pub struct IntentAuthorizationCredential {
     pub forbidden_exports: Vec<String>,
     pub valid_until: i64,
     pub parent_cp_hash: String,
+    /// Present when a parent caller issued this credential instead of the
+    /// operator: the full parent credential this one attenuates. The outer
+    /// `signature` is then by the parent's caller key, and verification
+    /// walks the chain to the operator-signed root. Part of the signable
+    /// view, so the child's signature binds the exact parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Box<IntentAuthorizationCredential>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
     /// Optional ML-DSA-65 signature (hex) over the same digest as
@@ -63,6 +83,9 @@ pub struct SignableIac {
     pub forbidden_exports: Vec<String>,
     pub valid_until: i64,
     pub parent_cp_hash: String,
+    /// See the `parent` field on [`IntentAuthorizationCredential`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Box<IntentAuthorizationCredential>>,
 }
 
 impl IntentAuthorizationCredential {
@@ -82,7 +105,108 @@ impl IntentAuthorizationCredential {
             forbidden_exports: self.forbidden_exports.clone(),
             valid_until: self.valid_until,
             parent_cp_hash: self.parent_cp_hash.clone(),
+            parent: self.parent.clone(),
         }
+    }
+
+    /// The operator-issued credential at the root of the delegation chain:
+    /// this credential itself when it was not delegated.
+    pub fn root(&self) -> &IntentAuthorizationCredential {
+        match &self.parent {
+            Some(parent) => parent.root(),
+            None => self,
+        }
+    }
+
+    /// Number of parent links above this credential: 0 when operator-issued.
+    pub fn delegation_depth(&self) -> usize {
+        match &self.parent {
+            Some(parent) => 1 + parent.delegation_depth(),
+            None => 0,
+        }
+    }
+
+    /// Attenuation check: every dimension of `self` must be a narrowing of
+    /// `parent`. Subset channels, models and tools; forbidden exports only
+    /// grow; expiry never moves later; the context bound and the decoder /
+    /// stimulation policy fields cannot change.
+    pub fn check_attenuation(
+        &self,
+        parent: &IntentAuthorizationCredential,
+    ) -> Result<(), DelegationError> {
+        let subset = |child: &[String], parent: &[String], what: &str| {
+            for entry in child {
+                if !parent.contains(entry) {
+                    return Err(DelegationError::Widened(format!("{what}: {entry}")));
+                }
+            }
+            Ok(())
+        };
+        subset(
+            &self.permitted_channels,
+            &parent.permitted_channels,
+            "channel",
+        )?;
+        subset(&self.model_allowlist, &parent.model_allowlist, "model")?;
+        subset(&self.tool_allowlist, &parent.tool_allowlist, "tool")?;
+        // Forbidden exports narrow by growing: the child may forbid more,
+        // never fewer.
+        subset(
+            &parent.forbidden_exports,
+            &self.forbidden_exports,
+            "forbidden export",
+        )?;
+        if self.valid_until > parent.valid_until {
+            return Err(DelegationError::Widened("expiry beyond parent".into()));
+        }
+        if self.context_merkle_bound != parent.context_merkle_bound {
+            return Err(DelegationError::Widened("context bound changed".into()));
+        }
+        if self.decoder_version != parent.decoder_version
+            || self.stimulation_policy != parent.stimulation_policy
+        {
+            return Err(DelegationError::Widened("policy fields changed".into()));
+        }
+        Ok(())
+    }
+
+    /// Build an unsigned child credential that attenuates `parent`, ready to
+    /// be signed with the PARENT's caller key (`sign`). Fails when any field
+    /// would widen the parent or the parent has no caller binding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_delegated(
+        parent: &IntentAuthorizationCredential,
+        scope_id: impl Into<String>,
+        caller_pubkey: impl Into<String>,
+        permitted_channels: Vec<String>,
+        model_allowlist: Vec<String>,
+        tool_allowlist: Vec<String>,
+        forbidden_exports: Vec<String>,
+        valid_until: i64,
+        parent_cp_hash: impl Into<String>,
+    ) -> Result<Self, DelegationError> {
+        if parent.caller_pubkey.is_none() {
+            return Err(DelegationError::UnboundParent);
+        }
+        let child = Self {
+            version: parent.version.clone(),
+            scope_id: scope_id.into(),
+            caller_pubkey: Some(caller_pubkey.into()),
+            permitted_channels,
+            model_allowlist,
+            tool_allowlist,
+            decoder_version: parent.decoder_version.clone(),
+            stimulation_policy: parent.stimulation_policy.clone(),
+            context_merkle_bound: parent.context_merkle_bound.clone(),
+            forbidden_exports,
+            valid_until,
+            parent_cp_hash: parent_cp_hash.into(),
+            parent: Some(Box::new(parent.clone())),
+            signature: None,
+            pqc_signature: None,
+        };
+        child.check_attenuation(parent)?;
+        Ok(child)
     }
 
     pub fn hash_hex(&self) -> Result<String, crate::canonical::CanonicalError> {
@@ -149,6 +273,7 @@ impl IntentAuthorizationCredential {
             forbidden_exports,
             valid_until,
             parent_cp_hash: parent_cp_hash.into(),
+            parent: None,
             signature: None,
             pqc_signature: None,
         }
@@ -313,6 +438,9 @@ impl IntentAuthorizationCredential {
         let mut next = self.clone();
         next.signature = None;
         next.pqc_signature = None;
+        // Re-issue is an operator act: the result is a new chain root, so
+        // any delegation parent on the old credential is dropped.
+        next.parent = None;
         next.caller_pubkey = Some(caller);
         next.valid_until = req.now + req.ttl_secs;
         next.parent_cp_hash = req.parent_cp_hash.clone();
@@ -424,6 +552,7 @@ mod tests {
             forbidden_exports: vec!["cloud-telemetry".into()],
             valid_until: 4_102_444_800,
             parent_cp_hash: "0".repeat(64),
+            parent: None,
             signature: None,
             pqc_signature: None,
         }
@@ -604,5 +733,173 @@ mod tests {
         assert!(sample_iac().verify_pqc(&vk).is_err());
         // Old JSON (no pqc field) still parses.
         let _: IntentAuthorizationCredential = serde_json::from_str(&classical_only).unwrap();
+    }
+
+    fn operator_signed_parent(operator: &Keys, caller: &Keys) -> IntentAuthorizationCredential {
+        let mut iac = sample_iac();
+        iac.caller_pubkey = Some(caller.public_key().to_hex());
+        iac.sign(operator).unwrap();
+        iac
+    }
+
+    fn delegate(
+        parent: &IntentAuthorizationCredential,
+        parent_caller: &Keys,
+        child_caller: &Keys,
+        scope: &str,
+    ) -> IntentAuthorizationCredential {
+        let mut child = IntentAuthorizationCredential::new_delegated(
+            parent,
+            scope,
+            child_caller.public_key().to_hex(),
+            parent.permitted_channels.clone(),
+            parent.model_allowlist.clone(),
+            parent.tool_allowlist.clone(),
+            parent.forbidden_exports.clone(),
+            parent.valid_until,
+            "2".repeat(64),
+        )
+        .unwrap();
+        child.sign(parent_caller).unwrap();
+        child
+    }
+
+    #[test]
+    fn delegated_chain_signs_verifies_and_counts_depth() {
+        let operator = Keys::generate();
+        let caller_a = Keys::generate();
+        let caller_b = Keys::generate();
+        let parent = operator_signed_parent(&operator, &caller_a);
+        let child = delegate(&parent, &caller_a, &caller_b, "child-scope");
+        // The child's signature binds the exact embedded parent.
+        child
+            .verify_signature(&caller_a.public_key().to_hex())
+            .unwrap();
+        let mut tampered = child.clone();
+        tampered.parent.as_mut().unwrap().scope_id = "other".into();
+        assert!(tampered
+            .verify_signature(&caller_a.public_key().to_hex())
+            .is_err());
+        assert_eq!(child.delegation_depth(), 1);
+        assert_eq!(child.root().scope_id, parent.scope_id);
+        let grandchild = delegate(&child, &caller_b, &Keys::generate(), "grand-scope");
+        assert_eq!(grandchild.delegation_depth(), 2);
+        assert_eq!(grandchild.root().scope_id, parent.scope_id);
+        // Serde roundtrip keeps the chain; old JSON without `parent` parses.
+        let json = serde_json::to_string(&grandchild).unwrap();
+        let back: IntentAuthorizationCredential = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.delegation_depth(), 2);
+        let plain = serde_json::to_string(&parent).unwrap();
+        assert!(!plain.contains("\"parent\""));
+    }
+
+    #[test]
+    fn delegation_attenuation_rejects_every_widening() {
+        let operator = Keys::generate();
+        let caller_a = Keys::generate();
+        let parent = operator_signed_parent(&operator, &caller_a);
+        let base = |p: &IntentAuthorizationCredential| {
+            IntentAuthorizationCredential::new_delegated(
+                p,
+                "child",
+                caller_a.public_key().to_hex(),
+                p.permitted_channels.clone(),
+                p.model_allowlist.clone(),
+                p.tool_allowlist.clone(),
+                p.forbidden_exports.clone(),
+                p.valid_until,
+                "2".repeat(64),
+            )
+        };
+        // An exact copy attenuates (narrowing is permitted, not required).
+        base(&parent).unwrap();
+        // Narrower is fine: fewer tools, earlier expiry, more forbidden exports.
+        let narrower_ok = IntentAuthorizationCredential::new_delegated(
+            &parent,
+            "child",
+            caller_a.public_key().to_hex(),
+            vec![],
+            vec![],
+            vec![],
+            vec!["cloud-telemetry".into(), "gpu-state".into()],
+            parent.valid_until - 10,
+            "2".repeat(64),
+        )
+        .unwrap();
+        narrower_ok.check_attenuation(&parent).unwrap();
+        // Wider channel / model / tool lists fail.
+        let mut wider = base(&parent).unwrap();
+        wider.permitted_channels.push("cloud-llm".into());
+        assert!(matches!(
+            wider.check_attenuation(&parent),
+            Err(DelegationError::Widened(_))
+        ));
+        let mut wider = base(&parent).unwrap();
+        wider.model_allowlist.push("gpt-x".into());
+        assert!(wider.check_attenuation(&parent).is_err());
+        let mut wider = base(&parent).unwrap();
+        wider.tool_allowlist.push("github.merge".into());
+        assert!(wider.check_attenuation(&parent).is_err());
+        // Dropping a forbidden export widens.
+        let mut wider = base(&parent).unwrap();
+        wider.forbidden_exports.clear();
+        assert!(wider.check_attenuation(&parent).is_err());
+        // Later expiry widens.
+        let mut wider = base(&parent).unwrap();
+        wider.valid_until = parent.valid_until + 1;
+        assert!(wider.check_attenuation(&parent).is_err());
+        // A changed context bound widens.
+        let mut wider = base(&parent).unwrap();
+        wider.context_merkle_bound = "e".repeat(64);
+        assert!(wider.check_attenuation(&parent).is_err());
+        // new_delegated itself refuses a wider tool list.
+        assert!(IntentAuthorizationCredential::new_delegated(
+            &parent,
+            "child",
+            caller_a.public_key().to_hex(),
+            parent.permitted_channels.clone(),
+            parent.model_allowlist.clone(),
+            vec!["github.comment".into(), "github.merge".into()],
+            parent.forbidden_exports.clone(),
+            parent.valid_until,
+            "2".repeat(64),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn delegation_requires_bound_parent_and_reissue_drops_chain() {
+        let operator = Keys::generate();
+        // An operator IAC with no caller binding cannot delegate.
+        let unbound = sample_iac();
+        assert!(matches!(
+            IntentAuthorizationCredential::new_delegated(
+                &unbound,
+                "child",
+                "a".repeat(64),
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                100,
+                "2".repeat(64),
+            ),
+            Err(DelegationError::UnboundParent)
+        ));
+        // Re-issue is an operator act: a caller-signed delegated credential
+        // cannot be reissued at all.
+        let caller_a = Keys::generate();
+        let parent = operator_signed_parent(&operator, &caller_a);
+        let mut child = delegate(&parent, &caller_a, &Keys::generate(), "child-scope");
+        assert!(child
+            .reissue(&operator.public_key().to_hex(), &req())
+            .is_err());
+        // If an operator-signed credential carries a parent, reissue drops
+        // it: the result is a new chain root.
+        child.sign(&operator).unwrap();
+        let (next, _) = child
+            .reissue(&operator.public_key().to_hex(), &req())
+            .unwrap();
+        assert!(next.parent.is_none());
     }
 }
