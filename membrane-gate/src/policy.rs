@@ -32,6 +32,8 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "github_repo_allowlist",
     "deploy_target_allowlist",
     "approval",
+    "canary_scope_ids",
+    "canary_caller_pubkeys",
     "revision",
 ];
 
@@ -1067,6 +1069,18 @@ identities:
         let report = validate_registry(&registry);
         assert_eq!(report.errors, Vec::<String>::new());
         assert_eq!(report.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn canary_keys_are_known_top_level() {
+        let text = base_registry_yaml()
+            + "canary_scope_ids: [\"decoy-scope\"]\ncanary_caller_pubkeys: [\"aa\"]\n";
+        let (registry, report) = validate_registry_text(&text);
+        assert!(report.is_valid(), "unexpected errors: {:?}", report.errors);
+        assert_eq!(
+            registry.unwrap().canary_scope_ids,
+            vec!["decoy-scope".to_string()]
+        );
     }
 
     #[test]

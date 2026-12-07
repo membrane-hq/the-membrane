@@ -692,6 +692,8 @@ mod tests {
             model_api_url: None,
             github_repo_allowlist: vec![],
             deploy_target_allowlist: vec![],
+            canary_scope_ids: vec![],
+            canary_caller_pubkeys: vec![],
             revision: 0,
         };
         let gate = Gate::new(
