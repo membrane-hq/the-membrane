@@ -11,4 +11,5 @@ description = "synthetic test-only PEM keys (OIDC fixtures, edge test keys)"
 paths = [
   '''^membrane-gate/tests/fixtures/.*\.pem$''',
   '''^deploy/edge/test-keys/.*\.pem$''',
+  '''^membrane-mcp/tests/fixtures/.*\.pem$''',
 ]
