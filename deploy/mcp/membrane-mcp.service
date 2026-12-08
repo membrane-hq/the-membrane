@@ -1,0 +1,25 @@
+[Unit]
+Description=Membrane MCP adapter (OAuth boundary for the Membrane gate)
+Documentation=https://github.com/membrane-hq/the-membrane
+# Startup ordering is load-bearing: the adapter fails fast when the gate's
+# live handoff does not answer, so it must start after the gate and never
+# instead of it.
+After=membrane-gate.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=membrane
+Group=membrane
+ExecStartPre=/usr/bin/membrane-mcp check --config /etc/membrane-mcp/adapter.yaml
+ExecStart=/usr/bin/membrane-mcp serve --config /etc/membrane-mcp/adapter.yaml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/membrane-mcp
+
+[Install]
+WantedBy=multi-user.target
