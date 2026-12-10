@@ -72,6 +72,11 @@ jobs:
           docker run --rm --user 0 -v membrane-pilot-llama-models:/models alpine:3 \
             sh -ec 'test $(stat -c %s /models/qwen2.5-0.5b-instruct-q4_k_m.gguf) -gt 104857600 \
               && [ "$(head -c 4 /models/qwen2.5-0.5b-instruct-q4_k_m.gguf)" = GGUF ]'
+          # Pin the model content: fail the run unless the fetched bytes are
+          # the reviewed model. Update the pin when intentionally bumping it.
+          docker run --rm --user 0 -v membrane-pilot-llama-models:/models alpine:3 \
+            sh -ec 'test "$(sha256sum /models/qwen2.5-0.5b-instruct-q4_k_m.gguf | cut -d" " -f1)" \
+              = "''' + SHA + '''"'
           # Record the fetched model's identity for the run manifest.
           model_sha256=$(docker run --rm --user 0 -v membrane-pilot-llama-models:/models alpine:3 \
             sha256sum /models/qwen2.5-0.5b-instruct-q4_k_m.gguf | cut -d' ' -f1)
