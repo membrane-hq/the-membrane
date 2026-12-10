@@ -82,6 +82,10 @@ impl TokenValidator {
             .or_else(|| self.keys.iter().find(|(kid, _)| kid.is_none()))
             .ok_or(AuthError::UnknownKey)?;
         let mut validation = Validation::new(header.alg);
+        // Match the gate's own JWT handling (edge_auth, oidc): no expiry
+        // grace, and honor not-before.
+        validation.leeway = 0;
+        validation.validate_nbf = true;
         validation.set_issuer(std::slice::from_ref(&self.issuer));
         validation.set_audience(std::slice::from_ref(&self.resource));
         let data = decode::<Claims>(token, &key.1, &validation).map_err(|e| match e.kind() {
