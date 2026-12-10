@@ -204,7 +204,11 @@ impl OperationJournal {
         let mut prev = cache.head.clone();
         let mut index = cache.records.len() as u64;
         let mut parsed = Vec::new();
-        for line in tail.strip_suffix(b"\n").unwrap_or(&tail).split(|b| *b == b'\n') {
+        for line in tail
+            .strip_suffix(b"\n")
+            .unwrap_or(&tail)
+            .split(|b| *b == b'\n')
+        {
             let frame: Frame = serde_json::from_slice(line).map_err(|e| failure(e.to_string()))?;
             let checksum = digest(&(frame.sequence, &frame.previous, &frame.record))?;
             if frame.sequence != index || frame.previous != prev || frame.checksum != checksum {
@@ -590,7 +594,11 @@ fn failure(e: impl std::fmt::Display) -> GateError {
 
 /// Fold one journal record into the recovery state. Checkpoint signatures
 /// and chain links are verified when the record first enters the fold.
-fn apply_recovery(recovered: &mut Recovery, record: &Record, operator: &str) -> Result<(), GateError> {
+fn apply_recovery(
+    recovered: &mut Recovery,
+    record: &Record,
+    operator: &str,
+) -> Result<(), GateError> {
     use membrane_core::{event::MembranePayload, rollup::cp_hash_hex};
     match record {
         Record::PublicationAborted { token } => {
@@ -642,9 +650,7 @@ fn apply_recovery(recovered: &mut Recovery, record: &Record, operator: &str) -> 
             }
             recovered.pending.remove(token);
         }
-        Record::Sever { scope, reason, at } => {
-            recovered.chain.mark_degraded(scope, reason, *at)
-        }
+        Record::Sever { scope, reason, at } => recovered.chain.mark_degraded(scope, reason, *at),
         _ => {}
     }
     Ok(())
