@@ -106,6 +106,8 @@ impl LlmProxy {
         membrane_core::tls::install_default_provider();
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
+            // Never follow redirects: the request carries chat content.
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let resp = client
             .post(&endpoint)
@@ -115,7 +117,16 @@ impl LlmProxy {
             .context("model API request")?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            // Bound and sanitize upstream error text: it reaches caller-visible
+            // errors and must stay small and inert.
+            let body: String = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(1024)
+                .collect();
             bail!("model API status {status}: {body}");
         }
         let parsed: ChatResponse = resp.json().await.context("model API response")?;
