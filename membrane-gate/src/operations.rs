@@ -202,13 +202,15 @@ impl OperationJournal {
             return Err(failure("torn journal tail; operator review required"));
         }
         let mut prev = cache.head.clone();
-        let mut index = cache.records.len() as u64;
+        let start_index = cache.records.len() as u64;
         let mut parsed = Vec::new();
-        for line in tail
+        for (offset, line) in tail
             .strip_suffix(b"\n")
             .unwrap_or(&tail)
             .split(|b| *b == b'\n')
+            .enumerate()
         {
+            let index = start_index + offset as u64;
             let frame: Frame = serde_json::from_slice(line).map_err(|e| failure(e.to_string()))?;
             let checksum = digest(&(frame.sequence, &frame.previous, &frame.record))?;
             if frame.sequence != index || frame.previous != prev || frame.checksum != checksum {
@@ -216,7 +218,6 @@ impl OperationJournal {
             }
             prev = frame.checksum.clone();
             parsed.push((frame.record, checksum));
-            index += 1;
         }
         for (record, checksum) in parsed {
             cache.records.push(record);
