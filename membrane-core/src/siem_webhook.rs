@@ -186,6 +186,10 @@ impl ReqwestWebhookPoster {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .user_agent(concat!("membrane-siem-webhook/", env!("CARGO_PKG_VERSION")))
+            // Never follow redirects: the request carries the shared-secret
+            // header and event bodies, and reqwest forwards custom headers to
+            // redirect targets. Matches every other client in the repo.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| SiemWebhookError::Http(err.to_string()))?;
         Ok(Self { client })
