@@ -145,6 +145,9 @@ pub enum Resolution {
 }
 
 const MAX_OPEN: usize = 1_000;
+/// Per-identity quota, so one caller cannot exhaust the global cap and block
+/// every other caller's holds.
+const MAX_OPEN_PER_IDENTITY: usize = 100;
 
 pub struct ApprovalStore {
     path: Option<PathBuf>,
@@ -245,6 +248,18 @@ impl ApprovalStore {
             .count();
         if open >= MAX_OPEN {
             return Err(store_err("too many open approvals"));
+        }
+        let identity_open = inner
+            .items
+            .values()
+            .filter(|a| {
+                a.identity == identity
+                    && matches!(a.state, ApprovalState::Pending | ApprovalState::Approved)
+                    && !a.is_expired(now)
+            })
+            .count();
+        if identity_open >= MAX_OPEN_PER_IDENTITY {
+            return Err(store_err("too many open approvals for this identity"));
         }
         inner.seq += 1;
         let id = hex::encode(Sha256::digest(
@@ -404,6 +419,58 @@ mod tests {
             .unwrap();
         assert!(!fresh);
         assert_eq!(a.id, b.id);
+    }
+
+    #[test]
+    fn per_identity_quota_leaves_room_for_other_callers() {
+        let store = ApprovalStore::in_memory();
+        for i in 0..MAX_OPEN_PER_IDENTITY {
+            let (_, fresh) = store
+                .open_hold(
+                    &format!("hash-{i}"),
+                    "busy",
+                    "scope",
+                    "github.merge",
+                    "acme/pilot",
+                    serde_json::json!({}),
+                    10,
+                    100,
+                    "iac",
+                    "policy",
+                )
+                .unwrap();
+            assert!(fresh);
+        }
+        // The identity at quota is refused...
+        assert!(store
+            .open_hold(
+                "one-more",
+                "busy",
+                "scope",
+                "github.merge",
+                "acme/pilot",
+                serde_json::json!({}),
+                10,
+                100,
+                "iac",
+                "policy",
+            )
+            .is_err());
+        // ...while another identity still opens holds.
+        assert!(store
+            .open_hold(
+                "other",
+                "quiet",
+                "scope",
+                "github.merge",
+                "acme/pilot",
+                serde_json::json!({}),
+                10,
+                100,
+                "iac",
+                "policy",
+            )
+            .is_ok());
     }
 
     #[test]
