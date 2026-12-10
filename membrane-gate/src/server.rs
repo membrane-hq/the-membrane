@@ -241,8 +241,13 @@ async fn chat_completions(
         Err(err) => {
             if !authorized {
                 record_denied_identity(&state, &err, "chat", identity.clone());
+                // Only a refusal before dispatch earns a blocked receipt. Once
+                // the intent checkpoint is published and dispatch began, a
+                // failed model call is not "blocked": the receipt chain would
+                // contradict itself. Mirrors the tools/deploy paths, which
+                // record post-dispatch failures as uncertain, never blocked.
+                publish_blocked_receipt(&state, &headers, Some(&req.model), None, &err).await;
             }
-            publish_blocked_receipt(&state, &headers, Some(&req.model), None, &err).await;
             gate_error_response(err)
         }
     }
@@ -1161,6 +1166,18 @@ async fn trip_canary(
     )))
 }
 
+/// Signed receipts get the same hygiene as the audit log: no control
+/// characters and a bounded length, so upstream or caller-controlled text
+/// (for example a model backend's error body) cannot bloat or inject into
+/// the published evidence chain.
+fn receipt_reason(err: &GateError) -> String {
+    err.to_string()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(256)
+        .collect()
+}
+
 async fn publish_blocked_receipt(
     state: &GateServerState,
     headers: &HeaderMap,
@@ -1196,7 +1213,7 @@ async fn publish_blocked_receipt(
             tool_id,
             tool_allowlist: &tools,
             iac_hash: iac_hash.as_deref(),
-            reason: &err.to_string(),
+            reason: &receipt_reason(err),
             now: now_secs(),
             last_cp_hash: &last_cp_hash,
             prev_event_id: prev_event_id.as_deref(),
