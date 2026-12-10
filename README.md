@@ -24,6 +24,8 @@ The repo also includes a demo of the operator workflow: authorization checks and
 
 ## Documents
 
+Full catalog, grouped by kind with status labels: [docs/README.md](docs/README.md).
+
 | File | Description |
 |------|-------------|
 | [docs/pilot.md](docs/pilot.md) | Self-hosted pilots: what a pilot covers, prerequisites, evaluation and contact |
@@ -32,6 +34,8 @@ The repo also includes a demo of the operator workflow: authorization checks and
 | [docs/product.md](docs/product.md) | Product overview and deployment |
 | [docs/reference-stack.md](docs/reference-stack.md) | Self-hosted deployment with local models, including air-gapped operation |
 | [docs/caller-identity.md](docs/caller-identity.md) | Caller-bound signed IACs and identity grants |
+| [docs/sub-delegation.md](docs/sub-delegation.md) | Narrow-only sub-delegation and cascading revoke |
+| [docs/canary-credentials.md](docs/canary-credentials.md) | Canary credentials tripwire for probing agents |
 | [docs/signing-key.md](docs/signing-key.md) | Signing-key handling |
 | [docs/operator-identity-rotation.md](docs/operator-identity-rotation.md) | Operator identity rotation record (2026-12-03) |
 | [docs/approval-gates.md](docs/approval-gates.md) | Holding out-of-scope tool calls for operator approval |
@@ -44,6 +48,8 @@ The repo also includes a demo of the operator workflow: authorization checks and
 | [docs/siem-export.md](docs/siem-export.md) | Vendor-neutral SIEM/SOC export (JSON Lines and OCSF-inspired JSON) |
 | [docs/siem-export-hardened.md](docs/siem-export-hardened.md) | Hardened SIEM export with hash-chained spool and fail-closed mode |
 | [docs/github-connector.md](docs/github-connector.md) | GitHub connector configuration |
+| [docs/mcp-chatgpt.md](docs/mcp-chatgpt.md) | Connect a Membrane gate to ChatGPT through the OAuth MCP adapter |
+| [docs/pqc-anchor-runbook.md](docs/pqc-anchor-runbook.md) | PQC anchor runbook: keygen, anchor and anchor-verify operations |
 | [docs/settlement-adapters.md](docs/settlement-adapters.md) | Design direction: spend as policy (Routstr, Crossmint) |
 | [docs/advisor.md](docs/advisor.md) | Recommendation advisor: turns denials into a reviewable policy patch |
 | [docs/evm-enforcement.md](docs/evm-enforcement.md) | Design direction: EVM smart accounts as an authorization destination |
@@ -52,6 +58,8 @@ The repo also includes a demo of the operator workflow: authorization checks and
 | [docs/audit-fixes.md](docs/audit-fixes.md) | Enforcement fixes and remaining limits |
 | [docs/merkle-trees.md](docs/merkle-trees.md) | Merkle constructions: set commitments and the ordered receipt log tree |
 | [docs/cryptography.md](docs/cryptography.md) | Cryptographic inventory: algorithms in use, quantum status, CNSA 2.0 targets |
+| [docs/eu-ai-act-mapping.md](docs/eu-ai-act-mapping.md) | How shipped features map to EU AI Act articles 12, 14 and 15 |
+| [docs/hybrid-signature-audit.md](docs/hybrid-signature-audit.md) | Read-only audit of every sign/verify site (record) |
 | [membrane-hq/membrane-site](https://github.com/membrane-hq/membrane-site) | Public site repository ([themembrane.org](https://themembrane.org)) |
 | [research/](research/) | Cognitive-boundary research: whitepaper, open-research appendix, single-file edition and PDF (not operator documentation) |
 
@@ -177,11 +185,20 @@ membrane chat --gate-url http://<deploy-host>:8787 \
 ### Layout
 
 ```text
-schemas/              JSON Schema (MembraneEvent, IAC, RollupBundle, membrane.cp.router)
-membrane-core/        Events, Merkle, attestation bus publisher/subscriber
-membrane-gate/        IAC fail-closed gate + pluggable model API proxy
-membrane-cli/         `membrane` binary
-tools/                channel registry YAML, local relay config
+schemas/               JSON Schema (MembraneEvent, IAC, RollupBundle, membrane.cp.router)
+membrane-core/         Events, Merkle, attestation bus publisher/subscriber
+membrane-gate/         IAC fail-closed gate + pluggable model API proxy
+membrane-cli/          `membrane` binary
+membrane-mcp/          OAuth-protected MCP adapter routing tool calls through the gate
+membrane-advisor/      Recommendation advisor service
+membrane-dashboard/    Local operator audit dashboard
+membrane-proof-target/ Demo target the deploy-boundary proof deploys to
+fuzz/                  Fuzz targets (parsers CI job)
+deploy/                Deployment assets: gate, edge, relay, demo, GRASP backup
+docs/                  Operator documentation (catalog: docs/README.md)
+research/              Cognitive-boundary research papers (not operator documentation)
+scripts/               Build and maintenance scripts
+tools/                 Channel registry YAML, local relay config
 ```
 
 **Stack:** Rust workspace (`membrane-core`, `membrane-gate`, `membrane-cli`). AGPL-3.0 for code.
