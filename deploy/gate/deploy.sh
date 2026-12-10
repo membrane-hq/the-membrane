@@ -31,6 +31,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 MODEL_URL="https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf"
 MODEL_FILE="qwen2.5-0.5b-instruct-q4_k_m.gguf"
+# Pinned content hash of the reviewed model. Verified on the host whether the
+# volume was just populated or already held the file. Update the pin only
+# when intentionally bumping the model.
+MODEL_SHA256="74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
 
 if [[ "$BUILD_LOCAL" = 0 ]]; then
   if [[ -z "${MEMBRANE_GATE_IMAGE:-}" ]]; then
@@ -94,6 +98,7 @@ set -euo pipefail
 REMOTE_DIR='$REMOTE_DIR'
 MODEL_URL='$MODEL_URL'
 MODEL_FILE='$MODEL_FILE'
+MODEL_SHA256='$MODEL_SHA256'
 export MEMBRANE_GATE_IMAGE='$MEMBRANE_GATE_IMAGE'
 BUILD_LOCAL='$BUILD_LOCAL'
 
@@ -111,6 +116,15 @@ if ! docker run --rm -v membrane-llama-models:/models alpine \
     -v membrane-llama-models:/models \
     curlimages/curl:8.12.1 -fL \
     "\$MODEL_URL" -o "/models/\$MODEL_FILE"
+fi
+
+echo "==> Verifying \$MODEL_FILE sha256"
+actual_model_sha256=\$(docker run --rm -v membrane-llama-models:/models alpine \
+  sha256sum "/models/\$MODEL_FILE" | cut -d' ' -f1)
+if [[ "\$actual_model_sha256" != "\$MODEL_SHA256" ]]; then
+  echo "ERROR: model checksum mismatch: \$actual_model_sha256"
+  echo "  expected \$MODEL_SHA256; refusing to deploy an unverified model"
+  exit 1
 fi
 
 if [[ "\$BUILD_LOCAL" = 1 ]]; then
