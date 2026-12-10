@@ -82,7 +82,7 @@ pub struct UnresolvedDeploy {
     pub request: DeployRequest,
     pub evidence: Option<serde_json::Value>,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Recovery {
     pub chain: SessionChainState,
     pub callers: BTreeMap<String, String>,
@@ -92,13 +92,42 @@ pub struct OperationJournal {
     path: PathBuf,
     lock: Mutex<Option<File>>,
     writer: Mutex<()>,
+    cache: Mutex<JournalCache>,
 }
+
+/// Validated-prefix cache. The journal is append-only under the instance
+/// lock, so a prefix once verified is never re-read, re-hashed or re-folded:
+/// new bytes must chain to the cached head, and a shrinking file fails
+/// closed. Recovery folds each checkpoint signature once, not per query.
+struct JournalCache {
+    /// Byte length of the validated journal prefix.
+    validated_len: u64,
+    /// Checksum of the last validated frame.
+    head: String,
+    /// Parsed records of the validated prefix.
+    records: Vec<Record>,
+    /// Folded recovery: (operator, records folded, state).
+    recovery: Option<(String, usize, Recovery)>,
+}
+
+impl Default for JournalCache {
+    fn default() -> Self {
+        Self {
+            validated_len: 0,
+            head: "0".repeat(64),
+            records: Vec::new(),
+            recovery: None,
+        }
+    }
+}
+
 impl OperationJournal {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
             lock: Mutex::new(None),
             writer: Mutex::new(()),
+            cache: Mutex::new(JournalCache::default()),
         }
     }
     pub fn from_env() -> Self {
@@ -141,35 +170,72 @@ impl OperationJournal {
     }
     fn records_inner(&self) -> Result<Vec<Record>, GateError> {
         self.acquire()?;
-        let bytes = match fs::read(self.path.join("journal.jsonl")) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        let path = self.path.join("journal.jsonl");
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| failure("poisoned journal cache"))?;
+        let len = match fs::metadata(&path) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if cache.validated_len > 0 {
+                    return Err(failure("journal removed; operator review required"));
+                }
+                return Ok(vec![]);
+            }
             Err(e) => return Err(io_error(e)),
         };
-        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        if len < cache.validated_len {
+            return Err(failure("journal truncated; operator review required"));
+        }
+        if len == cache.validated_len {
+            return Ok(cache.records.clone());
+        }
+        // Validate only the unvalidated tail; it must chain to the cached head.
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = File::open(&path).map_err(io_error)?;
+        file.seek(SeekFrom::Start(cache.validated_len))
+            .map_err(io_error)?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail).map_err(io_error)?;
+        if !tail.ends_with(b"\n") {
             return Err(failure("torn journal tail; operator review required"));
         }
-        let mut prev = "0".repeat(64);
-        let mut records = vec![];
-        for (index, line) in bytes
+        let mut prev = cache.head.clone();
+        let start_index = cache.records.len() as u64;
+        let mut parsed = Vec::new();
+        for (offset, line) in tail
             .strip_suffix(b"\n")
-            .unwrap_or(&bytes)
+            .unwrap_or(&tail)
             .split(|b| *b == b'\n')
-            .filter(|l| !bytes.is_empty() || !l.is_empty())
             .enumerate()
         {
+            let index = start_index + offset as u64;
             let frame: Frame = serde_json::from_slice(line).map_err(|e| failure(e.to_string()))?;
             let checksum = digest(&(frame.sequence, &frame.previous, &frame.record))?;
-            if frame.sequence != index as u64
-                || frame.previous != prev
-                || frame.checksum != checksum
-            {
+            if frame.sequence != index || frame.previous != prev || frame.checksum != checksum {
                 return Err(failure("journal checksum/sequence discontinuity"));
             }
-            prev = frame.checksum;
-            records.push(frame.record);
+            prev = frame.checksum.clone();
+            parsed.push((frame.record, checksum));
         }
-        Ok(records)
+        for (record, checksum) in parsed {
+            cache.records.push(record);
+            cache.head = checksum;
+        }
+        cache.validated_len = len;
+        Ok(cache.records.clone())
+    }
+
+    /// Validate the journal tail, then report the frame count and head
+    /// checksum an append must chain to.
+    fn validated_head(&self) -> Result<(u64, String), GateError> {
+        let _ = self.records_inner()?;
+        let cache = self
+            .cache
+            .lock()
+            .map_err(|_| failure("poisoned journal cache"))?;
+        Ok((cache.records.len() as u64, cache.head.clone()))
     }
     // Gate session mutex serializes journal transitions; the instance lock excludes other processes.
     pub fn append(&self, record: Record) -> Result<(), GateError> {
@@ -177,18 +243,13 @@ impl OperationJournal {
         self.append_inner(record)
     }
     fn append_inner(&self, record: Record) -> Result<(), GateError> {
-        let records = self.records_inner()?;
-        let mut previous = "0".repeat(64);
-        for (i, record) in records.iter().enumerate() {
-            previous = digest(&(i as u64, &previous, record))?;
-        }
-        let sequence = records.len() as u64;
+        let (sequence, previous) = self.validated_head()?;
         let checksum = digest(&(sequence, &previous, &record))?;
         let frame = Frame {
             sequence,
             previous,
-            record,
-            checksum,
+            record: record.clone(),
+            checksum: checksum.clone(),
         };
         let mut bytes = serde_json::to_vec(&frame).map_err(|e| failure(e.to_string()))?;
         bytes.push(b'\n');
@@ -203,7 +264,16 @@ impl OperationJournal {
         file.sync_all().map_err(io_error)?;
         File::open(&self.path)
             .and_then(|f| f.sync_all())
-            .map_err(io_error)
+            .map_err(io_error)?;
+        // Durable: extend the validated prefix without re-reading it.
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| failure("poisoned journal cache"))?;
+        cache.records.push(record);
+        cache.head = checksum;
+        cache.validated_len += bytes.len() as u64;
+        Ok(())
     }
     pub fn reserve(&self, caller: &str, req: &ToolInvokeRequest) -> Result<PathBuf, GateError> {
         self.reserve_in_scope(caller, "legacy", req)
@@ -387,65 +457,25 @@ impl OperationJournal {
         ))
     }
     pub fn recover(&self, operator: &str) -> Result<Recovery, GateError> {
-        use membrane_core::{event::MembranePayload, rollup::cp_hash_hex};
-        let mut recovered = Recovery::default();
-        for record in self.records()? {
-            match record {
-                Record::PublicationAborted { token } => {
-                    recovered.pending.remove(&token);
-                }
-                Record::Publishing { token } => {
-                    recovered.pending.insert(token, ());
-                }
-                Record::Checkpoint {
-                    token,
-                    caller,
-                    event,
-                    bus_event_id,
-                } => {
-                    verify_operator_event(&event, operator).map_err(GateError::Bus)?;
-                    if event.prev_cp_hash != recovered.chain.last_cp_hash {
-                        return Err(failure("checkpoint chain discontinuity"));
-                    }
-                    if let MembranePayload::Router(p) = &event.payload {
-                        let scope = p
-                            .scope_id
-                            .as_deref()
-                            .ok_or_else(|| failure("checkpoint missing scope"))?;
-                        if p.parent_cp_hash != event.prev_cp_hash {
-                            return Err(failure("router parent mismatch"));
-                        }
-                        if let Some(owner) = recovered.callers.get(scope) {
-                            if !caller.is_empty() && owner != &caller {
-                                return Err(failure("scope reused by another caller"));
-                            }
-                        }
-                        if !caller.is_empty() {
-                            recovered.callers.insert(scope.into(), caller);
-                        }
-                        recovered.chain.begin_scope(scope);
-                        if Some(p.session_nonce) != recovered.chain.session_nonce.checked_add(1) {
-                            return Err(failure("scope nonce rollback"));
-                        }
-                        recovered.chain.session_nonce = p.session_nonce;
-                    }
-                    let hash = cp_hash_hex(&event).map_err(GateError::Bus)?;
-                    if event.event_type == membrane_core::event::EventType::CpRouter {
-                        recovered
-                            .chain
-                            .record_cp(hash, bus_event_id, event.timestamp);
-                    } else {
-                        recovered.chain.last_cp_hash = hash;
-                        recovered.chain.last_event_id = bus_event_id;
-                    }
-                    recovered.pending.remove(&token);
-                }
-                Record::Sever { scope, reason, at } => {
-                    recovered.chain.mark_degraded(&scope, &reason, at)
-                }
-                _ => {}
+        let records = self.records()?;
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| failure("poisoned journal cache"))?;
+        // Fold only records appended since the last fold; a failed fold is
+        // never cached, so the next call retries from the same point.
+        let (start, mut recovered) = match &cache.recovery {
+            Some((cached_operator, count, cached))
+                if cached_operator == operator && *count <= records.len() =>
+            {
+                (*count, cached.clone())
             }
+            _ => (0, Recovery::default()),
+        };
+        for record in &records[start..] {
+            apply_recovery(&mut recovered, record, operator)?;
         }
+        cache.recovery = Some((operator.to_string(), records.len(), recovered.clone()));
         Ok(recovered)
     }
     /// Extend the durable chain from authenticated relay events, never replace it with a window.
@@ -561,6 +591,70 @@ fn io_error(e: std::io::Error) -> GateError {
 }
 fn failure(e: impl std::fmt::Display) -> GateError {
     GateError::Connector(format!("journal failed closed: {e}"))
+}
+
+/// Fold one journal record into the recovery state. Checkpoint signatures
+/// and chain links are verified when the record first enters the fold.
+fn apply_recovery(
+    recovered: &mut Recovery,
+    record: &Record,
+    operator: &str,
+) -> Result<(), GateError> {
+    use membrane_core::{event::MembranePayload, rollup::cp_hash_hex};
+    match record {
+        Record::PublicationAborted { token } => {
+            recovered.pending.remove(token);
+        }
+        Record::Publishing { token } => {
+            recovered.pending.insert(token.clone(), ());
+        }
+        Record::Checkpoint {
+            token,
+            caller,
+            event,
+            bus_event_id,
+        } => {
+            verify_operator_event(event, operator).map_err(GateError::Bus)?;
+            if event.prev_cp_hash != recovered.chain.last_cp_hash {
+                return Err(failure("checkpoint chain discontinuity"));
+            }
+            if let MembranePayload::Router(p) = &event.payload {
+                let scope = p
+                    .scope_id
+                    .as_deref()
+                    .ok_or_else(|| failure("checkpoint missing scope"))?;
+                if p.parent_cp_hash != event.prev_cp_hash {
+                    return Err(failure("router parent mismatch"));
+                }
+                if let Some(owner) = recovered.callers.get(scope) {
+                    if !caller.is_empty() && owner != caller {
+                        return Err(failure("scope reused by another caller"));
+                    }
+                }
+                if !caller.is_empty() {
+                    recovered.callers.insert(scope.into(), caller.clone());
+                }
+                recovered.chain.begin_scope(scope);
+                if Some(p.session_nonce) != recovered.chain.session_nonce.checked_add(1) {
+                    return Err(failure("scope nonce rollback"));
+                }
+                recovered.chain.session_nonce = p.session_nonce;
+            }
+            let hash = cp_hash_hex(event).map_err(GateError::Bus)?;
+            if event.event_type == membrane_core::event::EventType::CpRouter {
+                recovered
+                    .chain
+                    .record_cp(hash, bus_event_id.clone(), event.timestamp);
+            } else {
+                recovered.chain.last_cp_hash = hash;
+                recovered.chain.last_event_id = bus_event_id.clone();
+            }
+            recovered.pending.remove(token);
+        }
+        Record::Sever { scope, reason, at } => recovered.chain.mark_degraded(scope, reason, *at),
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Event scope for the hybrid policy: router checkpoints carry `scope_id`,
@@ -1145,5 +1239,45 @@ mod tests {
         let status = spawn("replay", "replay").wait().unwrap();
         assert!(status.success(), "replayed reservation must be refused");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn truncated_journal_fails_closed() {
+        let path = directory();
+        let j = OperationJournal::new(path.clone());
+        let req = request();
+        let key = j.reserve_in_scope("caller", "scope", &req).unwrap();
+        j.finish(&key, true).unwrap();
+        // Shrink the file below the validated prefix: refuse, do not re-fold.
+        let journal = path.join("journal.jsonl");
+        let len = fs::metadata(&journal).unwrap().len();
+        File::options()
+            .write(true)
+            .open(&journal)
+            .unwrap()
+            .set_len(len - 10)
+            .unwrap();
+        assert!(j.records().is_err());
+        assert!(j.recover("operator").is_err());
+        drop(j);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn garbage_tail_fails_closed() {
+        let path = directory();
+        let j = OperationJournal::new(path.clone());
+        let req = request();
+        let key = j.reserve_in_scope("caller", "scope", &req).unwrap();
+        j.finish(&key, true).unwrap();
+        // Bytes appended past the validated prefix must chain to its head;
+        // an unparseable or unchained tail fails closed.
+        let journal = path.join("journal.jsonl");
+        let mut bytes = fs::read(&journal).unwrap();
+        bytes.extend_from_slice(b"{\"not\":\"a frame\"}\n");
+        fs::write(&journal, bytes).unwrap();
+        assert!(j.records().is_err());
+        drop(j);
+        fs::remove_dir_all(path).unwrap();
     }
 }
