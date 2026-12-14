@@ -32,7 +32,7 @@ jobs:
       - run: |
           cargo --list 2>&1 | grep -x '.*fuzz.*' || { echo "::error::cargo-fuzz not on PATH after install step"; exit 1; }
           cargo fuzz --version
-      - uses: actions/cache@v5
+      - uses: actions/cache@v6
         with:
           path: fuzz/target
           key: fuzz-v2-${{ runner.os }}-${{ hashFiles('fuzz/Cargo.toml') }}
