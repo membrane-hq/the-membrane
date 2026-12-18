@@ -4358,6 +4358,8 @@ mod tool_invoke_policy_tests {
             ArtifactStore, DeployConnector, DeployRequest, HttpPolicyExecutor, TargetEndpoints,
             DEPLOY_SCHEMA_VERSION, TOOL_DEPLOY_APPLY,
         };
+        use crate::operations::OperationJournal;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         const TARGET: &str = "proof-1";
 
@@ -4368,6 +4370,7 @@ mod tool_invoke_policy_tests {
             target_base: String,
             server: tokio::task::JoinHandle<()>,
             client: reqwest::Client,
+            writes: Arc<AtomicUsize>,
         }
 
         impl Drop for DeployRig {
@@ -4380,8 +4383,31 @@ mod tool_invoke_policy_tests {
         /// Gate wired like production: a caller whose grant covers no tools,
         /// `deploy.apply` holdable, the target in both deploy allowlists, the
         /// real HTTP executor against a live proof-target fixture.
-        async fn rig() -> DeployRig {
-            let (target_base, server) = membrane_proof_target::spawn_ephemeral(None).await.unwrap();
+        async fn rig(fail_after_write: bool) -> DeployRig {
+            let writes = Arc::new(AtomicUsize::new(0));
+            let observed = writes.clone();
+            let app = membrane_proof_target::router(None).layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let observed = observed.clone();
+                    async move {
+                        let write = request.method() == axum::http::Method::PUT
+                            && request.uri().path() == "/policy";
+                        if write {
+                            observed.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let response = next.run(request).await;
+                        if write && fail_after_write && response.status() == StatusCode::NO_CONTENT
+                        {
+                            // The fixture installed the bytes; the executor does not get success.
+                            return StatusCode::BAD_GATEWAY.into_response();
+                        }
+                        response
+                    }
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target_base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let (inventory, endpoints) =
                 TargetEndpoints::parse(&format!("{TARGET}={target_base}")).unwrap();
             let store_dir = std::env::temp_dir().join(Keys::generate().public_key().to_hex());
@@ -4404,6 +4430,7 @@ mod tool_invoke_policy_tests {
                 }),
             ));
             state.approvals = Some(Arc::new(ApprovalStore::in_memory()));
+            state.operations = Arc::new(OperationJournal::new(store_dir.join("journal")));
             state.deploy = Some(Arc::new(DeployConnector::new(
                 inventory,
                 ArtifactStore::open(&store_dir).unwrap(),
@@ -4416,6 +4443,7 @@ mod tool_invoke_policy_tests {
                 target_base,
                 server,
                 client: reqwest::Client::new(),
+                writes,
             }
         }
 
@@ -4474,9 +4502,96 @@ mod tool_invoke_policy_tests {
             )
         }
 
+        fn approve(state: &GateServerState, hold: &serde_json::Value) {
+            state
+                .approvals
+                .as_ref()
+                .unwrap()
+                .decide(
+                    hold["approval_id"].as_str().unwrap(),
+                    true,
+                    "oncall",
+                    None,
+                    now_secs(),
+                )
+                .unwrap();
+        }
+
+        fn reopen_journal(rig: &mut DeployRig) {
+            // Drop the original handle and its lock, then fold from disk rather than
+            // retaining the original journal's in-memory cache or session chain.
+            rig.state.operations = Arc::new(OperationJournal::new(rig.store_dir.join("journal")));
+            let recovered = rig
+                .state
+                .operations
+                .recover(&rig.state.gate.publisher_pubkey_hex())
+                .unwrap();
+            rig.state.session_chain = Arc::new(Mutex::new(recovered.chain));
+        }
+
+        #[tokio::test]
+        async fn approved_operation_is_not_redispatched_after_journal_recovery() {
+            for fail_after_write in [false, true] {
+                let mut rig = rig(fail_after_write).await;
+                let artifact = br#"{"max_count":7,"schema_version":1}"#;
+                let digest = rig.store.stage(artifact).unwrap();
+                let before = target_state(&rig).await;
+                let req = apply_request(
+                    &digest,
+                    before["state_sha256"].as_str().unwrap(),
+                    "op-recover",
+                );
+                let (status, hold) = send(&rig.state, &req).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{hold}");
+                assert_eq!(rig.writes.load(Ordering::SeqCst), 0);
+                approve(&rig.state, &hold);
+
+                let (status, result) = send(&rig.state, &req).await;
+                if fail_after_write {
+                    assert_eq!(status, StatusCode::BAD_GATEWAY, "{result}");
+                    assert_eq!(result["status"], "uncertain");
+                } else {
+                    assert_eq!(status, StatusCode::OK, "{result}");
+                }
+                assert_eq!(rig.writes.load(Ordering::SeqCst), 1);
+                let installed = target_state(&rig).await;
+                assert_eq!(installed["policy_sha256"], digest);
+                assert_ne!(installed, before);
+
+                reopen_journal(&mut rig);
+                let open = rig.state.operations.unresolved_deploys().unwrap();
+                if fail_after_write {
+                    assert_eq!(open.len(), 1);
+                    assert_eq!(open[0].state, "uncertain");
+                    let review = crate::reconciliation::reconcile(&rig.state).await.unwrap();
+                    assert_eq!(review["automatic_retry"], false);
+                    assert_eq!(review["deploy_operations"][0]["state"], "operator_review");
+                } else {
+                    assert!(open.is_empty());
+                }
+
+                // Use fresh caller proofs and even a fresh operator decision. A
+                // rejection by proof replay or approval reuse would not test the journal.
+                let (status, hold) = send(&rig.state, &req).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{hold}");
+                approve(&rig.state, &hold);
+                let (status, retry) = send(&rig.state, &req).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{retry}");
+                assert!(
+                    retry["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("operation already reserved"),
+                    "{retry}"
+                );
+                assert_eq!(rig.writes.load(Ordering::SeqCst), 1);
+                assert_eq!(target_state(&rig).await, installed);
+            }
+        }
+
         #[tokio::test]
         async fn held_deploy_passes_recheck_and_executor_after_approval() {
-            let rig = rig().await;
+            let rig = rig(false).await;
             let artifact =
                 serde_json::to_vec(&json!({"max_count": 7, "schema_version": 1})).unwrap();
             let digest = rig.store.stage(&artifact).unwrap();
@@ -4500,20 +4615,15 @@ mod tool_invoke_policy_tests {
                 StatusCode::NOT_FOUND
             );
 
-            let holds = rig.state.approvals.as_ref().unwrap().list().unwrap();
-            assert_eq!(holds.len(), 1);
-            rig.state
-                .approvals
-                .as_ref()
-                .unwrap()
-                .decide(&holds[0].id, true, "oncall", None, now_secs())
-                .unwrap();
+            approve(&rig.state, &body);
 
             // Resumed after approval: recheck passes, the executor writes.
             let (status, body) = send(&rig.state, &req).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["ok"], true);
             assert_eq!(body["simulation"], false);
+
+            assert_eq!(rig.writes.load(Ordering::SeqCst), 1);
 
             // The target now enforces the exact staged artifact.
             let installed = rig
@@ -4574,7 +4684,7 @@ mod tool_invoke_policy_tests {
 
         #[tokio::test]
         async fn bytes_swapped_after_approval_are_refused_at_predispatch_recheck() {
-            let rig = rig().await;
+            let rig = rig(false).await;
             let artifact =
                 serde_json::to_vec(&json!({"max_count": 7, "schema_version": 1})).unwrap();
             let digest = rig.store.stage(&artifact).unwrap();
@@ -4583,16 +4693,11 @@ mod tool_invoke_policy_tests {
                 .unwrap()
                 .to_string();
             let req = apply_request(&digest, &prior, "op-deploy-9");
-            let (status, _) = send(&rig.state, &req).await;
-            assert_eq!(status, StatusCode::ACCEPTED);
-            let holds = rig.state.approvals.as_ref().unwrap().list().unwrap();
-            assert_eq!(holds.len(), 1);
-            rig.state
-                .approvals
-                .as_ref()
-                .unwrap()
-                .decide(&holds[0].id, true, "oncall", None, now_secs())
-                .unwrap();
+            let (status, hold) = send(&rig.state, &req).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{hold}");
+            approve(&rig.state, &hold);
+
+            let published_before = rig.state.gate.publisher().retained_local_events().len();
 
             // Bytes replaced behind the approved digest after the hold opened.
             std::fs::write(
@@ -4603,6 +4708,29 @@ mod tool_invoke_policy_tests {
 
             let (status, body) = send(&rig.state, &req).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+            let events = rig.state.gate.publisher().retained_local_events();
+            let denied = events[published_before..]
+                .iter()
+                .map(|envelope| {
+                    assert_eq!(
+                        envelope.pubkey.to_hex(),
+                        rig.state.gate.publisher_pubkey_hex()
+                    );
+                    membrane_core::nostr_bus::parse_membrane_event(envelope).unwrap()
+                })
+                .filter(|event| event.event_type == membrane_core::EventType::ActionBlocked)
+                .collect::<Vec<_>>();
+            assert_eq!(denied.len(), 1);
+            let membrane_core::MembranePayload::Generic(payload) = &denied[0].payload else {
+                panic!("expected a blocked-action payload");
+            };
+            let iac = rig.state.default_iac.as_ref().unwrap();
+            assert_eq!(payload["iac_hash"], iac.hash_hex().unwrap());
+            assert_eq!(payload["scope_id"], iac.scope_id);
+            assert_eq!(payload["tool_id"], TOOL_DEPLOY_APPLY);
+            assert_eq!(payload["reason"], body["error"]["message"]);
+            assert_eq!(rig.writes.load(Ordering::SeqCst), 0);
 
             // Refused before any write: the target is untouched and the
             // reservation closed as refused, never uncertain.
