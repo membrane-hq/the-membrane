@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.membrane-hq/the-membrane",
+  "title": "The Membrane",
+  "description": "OAuth-protected MCP adapter that routes tool calls through a self-hosted Membrane gate.",
+  "repository": {
+    "url": "https://github.com/membrane-hq/the-membrane",
+    "source": "github"
+  },
+  "version": "0.2.0",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/membrane-hq/the-membrane/membrane-mcp:0.2.0",
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://127.0.0.1:8790/mcp"
+      }
+    }
+  ]
+}
