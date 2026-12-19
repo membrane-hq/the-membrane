@@ -1,0 +1,60 @@
+name: Publish Membrane MCP 0.2.0 to the MCP Registry
+
+# One-time publication of the already-released adapter. Neither merging
+# this file nor creating a tag runs this workflow.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: publish-membrane-mcp-registry-0-2-0
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'membrane-hq/the-membrane' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE_COMMIT: e3d571843fccc6272c67304796ec313c56510156
+      MANIFEST_SHA256: 23a5e79fecaeab7471915ac04110deedb7035926583be05cd1810295935dfaa1
+      PUBLISHER_VERSION: v1.8.39
+      PUBLISHER_SHA256: df2520b60945e54538e966cd5f62c35e0cfea254a6b460043adf6cda3582bd29
+    steps:
+      - name: Check out the immutable adapter release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.RELEASE_COMMIT }}
+          persist-credentials: false
+      - name: Verify the tagged commit and exact listing metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          remote_tag=$(git ls-remote --exit-code origin refs/tags/mcp-v0.2.0)
+          test "${remote_tag%%$'\t'*}" = "$RELEASE_COMMIT"
+          printf '%s  server.json\n' "$MANIFEST_SHA256" | sha256sum --check
+      - name: Download and verify the official publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=mcp-publisher_linux_amd64.tar.gz
+          curl --fail --silent --show-error --location --max-time 90 \
+            --output "$archive" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/$PUBLISHER_VERSION/$archive"
+          printf '%s  %s\n' "$PUBLISHER_SHA256" "$archive" | sha256sum --check
+          tar -xzf "$archive" mcp-publisher
+      - name: Publish the pinned metadata using GitHub Actions OIDC
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME
+          HOME=$(mktemp -d "$RUNNER_TEMP/mcp-publisher-home.XXXXXX")
+          trap 'rm -rf -- "$HOME"' EXIT
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish --skip-existing ./server.json
