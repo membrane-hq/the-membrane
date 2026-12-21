@@ -112,7 +112,9 @@ access; the assertion check remains the second layer behind it.
 - the fully authorized request crosses edge, gate and backend and returns
   the backend's marker, and replaying it is refused;
 - the client environment carries no keys, tokens or upstream configuration;
-- the refusals appear in the gate log.
+- a request without an assertion increments the gate audit count and records a
+  structured denial on the operator-only loopback listener, without exposing
+  that listener to the agent network.
 
 Prerequisites: docker compose, jq, openssl, and the CLI plus the
 `operator-request` example built
