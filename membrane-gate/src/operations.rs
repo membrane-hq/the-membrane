@@ -874,14 +874,10 @@ mod tests {
 
     #[test]
     fn second_instance_is_excluded_and_lock_releases_on_drop() {
+        // Run the immediate-drop assertion without another test spawning a
+        // child that can inherit this file description until exec.
         let path = directory();
-        let first = OperationJournal::new(path.clone());
-        first.records().unwrap();
-        let second = OperationJournal::new(path.clone());
-        assert!(second.records().is_err());
-        drop(first);
-        assert!(second.records().is_ok());
-        drop(second);
+        run_journal_child(&path, "same_process_release");
         fs::remove_dir_all(path).unwrap();
     }
     #[test]
@@ -1145,8 +1141,27 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
-    /// Worker entry for `multiprocess_lock_and_replay`: does nothing unless
-    /// the parent spawned this test binary with the journal env set.
+    fn run_journal_child(dir: &Path, mode: &str) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "operations::tests::journal_child_worker",
+                "--test-threads=1",
+            ])
+            .env("MEMBRANE_JOURNAL_CHILD_DIR", dir)
+            .env("MEMBRANE_JOURNAL_CHILD_MODE", mode)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "journal child {mode}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Worker entry for journal lock fixtures. It is inert unless the parent
+    /// selected it explicitly and set the fixture environment.
     #[test]
     fn journal_child_worker() {
         let Ok(dir) = std::env::var("MEMBRANE_JOURNAL_CHILD_DIR") else {
@@ -1160,6 +1175,22 @@ mod tests {
             at: i,
         };
         match mode.as_str() {
+            "same_process_release" => {
+                j.records()
+                    .expect("first journal acquires the instance lock");
+                let second = OperationJournal::new(j.path.clone());
+                let err = second
+                    .records()
+                    .expect_err("second journal must be excluded while the first is open");
+                assert!(
+                    matches!(&err, GateError::Connector(msg) if msg.starts_with("journal failed closed: instance journal already locked:")),
+                    "expected lock contention, got {err}"
+                );
+                drop(j);
+                second
+                    .records()
+                    .expect("dropping the first journal lets the second acquire the lock");
+            }
             "contend" => {
                 let err = j
                     .append(record(0))
@@ -1195,26 +1226,6 @@ mod tests {
             return;
         }
         let dir = directory();
-        let exe = std::env::current_exe().unwrap();
-        let run = |mode: &str| {
-            let output = std::process::Command::new(&exe)
-                .args([
-                    "--exact",
-                    "operations::tests::journal_child_worker",
-                    "--test-threads=1",
-                ])
-                .env("MEMBRANE_JOURNAL_CHILD_DIR", &dir)
-                .env("MEMBRANE_JOURNAL_CHILD_MODE", mode)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "journal child {mode}: {}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-
         // Hold the lock across every attempt, independent of when a child is
         // scheduled. Counting successful exits from a race can count two
         // successive holders even when they never hold the lock together.
@@ -1223,13 +1234,13 @@ mod tests {
             .reserve("caller-mp", &op_request("op-shared"))
             .unwrap();
         for _ in 0..6 {
-            run("contend");
+            run_journal_child(&dir, "contend");
         }
         assert_eq!(holder.records().unwrap().len(), 1);
         drop(holder);
 
-        run("append");
-        run("replay");
+        run_journal_child(&dir, "append");
+        run_journal_child(&dir, "replay");
         let reopened = OperationJournal::new(dir.clone());
         let records = reopened.records().unwrap();
         assert_eq!(records.len(), 21);
