@@ -169,16 +169,23 @@ async fn tool_call(
     if !state.config.tools.iter().any(|t| t == name) {
         return mcp::JsonRpcResponse::error(id, -32602, format!("unknown tool '{name}'"));
     }
-    // The only tool this build serves.
-    let args = match mcp::parse_issue_read_args(&req.params) {
-        Ok(args) => args,
-        Err(e) => return mcp::JsonRpcResponse::error(id, -32602, e),
+    let call = match name {
+        "github_issue_read" => match mcp::parse_issue_read_args(&req.params) {
+            Ok(args) => {
+                state
+                    .gate
+                    .issue_read(&args.owner, &args.repo, args.issue_number)
+                    .await
+            }
+            Err(e) => return mcp::JsonRpcResponse::error(id, -32602, e),
+        },
+        "github_comment" => match mcp::parse_comment_args(&req.params) {
+            Ok(args) => state.gate.comment(args).await,
+            Err(e) => return mcp::JsonRpcResponse::error(id, -32602, e),
+        },
+        _ => return mcp::JsonRpcResponse::error(id, -32602, format!("unknown tool '{name}'")),
     };
-    match state
-        .gate
-        .issue_read(&args.owner, &args.repo, args.issue_number)
-        .await
-    {
+    match call {
         Ok(call) => {
             let evidence: Value = call
                 .evidence

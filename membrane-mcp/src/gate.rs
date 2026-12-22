@@ -5,7 +5,7 @@
 //! `/v1/tools/invoke`. The caller audience is per-gate-process, so it is
 //! read from the gate's `/health` handoff at startup and re-read once if the
 //! gate rejects a proof as unauthenticated (the gate restarted case). A
-//! refusal for any other reason is never retried.
+//! refusal for any other reason is never retried. Writes are never automatically retried.
 
 use crate::config::GateConfig;
 use membrane_core::caller::CallerProof;
@@ -87,7 +87,10 @@ impl GateClient {
         }
         use base64::Engine;
         let client = Self {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build()?,
             base: cfg.url.trim_end_matches('/').to_string(),
             gate_pubkey: cfg.pubkey.clone(),
             iac_b64: base64::engine::general_purpose::STANDARD.encode(&iac_text),
@@ -144,12 +147,38 @@ impl GateClient {
         Ok(call)
     }
 
+    pub async fn comment(&self, args: crate::mcp::CommentArgs) -> Result<GateCall, GateError> {
+        // Read the pinned process audience before a write, not by retrying a
+        // dispatched write. A restart in the gap produces the gate's refusal.
+        let audience = self.fetch_audience().await?;
+        let req = ToolInvokeRequest {
+            tool: membrane_gate::github::TOOL_GITHUB_COMMENT.to_string(),
+            operation_id: Some(args.operation_id),
+            model: self.model.clone(),
+            owner: args.owner,
+            repo: args.repo,
+            issue_number: Some(args.issue_number),
+            pull_number: None,
+            body: Some(args.body),
+            commit_title: None,
+        };
+        self.post_with_audience(&req, &audience).await
+    }
+
     async fn post<T: Serialize>(&self, req: &T) -> Result<GateCall, GateError> {
-        let nonce = hex::encode(rand::random::<[u8; 32]>());
         let audience = self.audience.read().await.clone();
+        self.post_with_audience(req, &audience).await
+    }
+
+    async fn post_with_audience<T: Serialize>(
+        &self,
+        req: &T,
+        audience: &str,
+    ) -> Result<GateCall, GateError> {
+        let nonce = hex::encode(rand::random::<[u8; 32]>());
         let proof = CallerProof::sign(
             &self.caller_keys,
-            &audience,
+            audience,
             "/v1/tools/invoke",
             req,
             &self.iac,
