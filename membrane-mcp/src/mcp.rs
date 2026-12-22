@@ -119,6 +119,25 @@ pub fn tools_list(enabled: &[String]) -> Value {
                     "additionalProperties": false
                 }
             }));
+        } else if name == "github_comment" {
+            tools.push(json!({
+                "name": "github_comment",
+                "title": "Post a GitHub issue comment",
+                "description": "Post one comment through the operator's Membrane gate. A hold is not a write. If the operator approves a hold, resubmit the identical arguments including operation_id. Never retry an uncertain result blindly or change the ID to force a retry.",
+                "annotations": { "readOnlyHint": false, "openWorldHint": true },
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "owner": { "type": "string", "description": "Repository owner" },
+                        "repo": { "type": "string", "description": "Repository name" },
+                        "issue_number": { "type": "integer", "minimum": 1, "description": "Issue number" },
+                        "body": { "type": "string", "minLength": 1, "description": "Exact comment text" },
+                        "operation_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Stable ID for this logical write, 1–128 bytes" }
+                    },
+                    "required": ["owner", "repo", "issue_number", "body", "operation_id"],
+                    "additionalProperties": false
+                }
+            }));
         }
     }
     json!({ "tools": tools })
@@ -159,6 +178,34 @@ pub fn parse_issue_read_args(params: &Value) -> Result<ToolArgs, String> {
         repo: repo.into(),
         issue_number,
     })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommentArgs {
+    pub owner: String,
+    pub repo: String,
+    pub issue_number: u64,
+    pub body: String,
+    pub operation_id: String,
+}
+
+pub fn parse_comment_args(params: &Value) -> Result<CommentArgs, &'static str> {
+    let args = params
+        .get("arguments")
+        .ok_or("tools/call params.arguments is required")?;
+    let args: CommentArgs = serde_json::from_value(args.clone())
+        .map_err(|_| "expected only owner, repo, issue_number, body, operation_id")?;
+    if args.owner.is_empty() || args.repo.is_empty() || args.issue_number == 0 {
+        return Err("owner and repo must be non-empty and issue_number must be positive");
+    }
+    if args.body.trim().is_empty() {
+        return Err("comment body must not be blank");
+    }
+    if args.operation_id.trim().is_empty() || args.operation_id.len() > 128 {
+        return Err("operation_id must be non-blank and at most 128 bytes");
+    }
+    Ok(args)
 }
 
 /// A CallToolResult carrying the downstream gate's own answer. The MCP
