@@ -874,14 +874,10 @@ mod tests {
 
     #[test]
     fn second_instance_is_excluded_and_lock_releases_on_drop() {
+        // Run the immediate-drop assertion without another test spawning a
+        // child that can inherit this file description until exec.
         let path = directory();
-        let first = OperationJournal::new(path.clone());
-        first.records().unwrap();
-        let second = OperationJournal::new(path.clone());
-        assert!(second.records().is_err());
-        drop(first);
-        assert!(second.records().is_ok());
-        drop(second);
+        run_journal_child(&path, "same_process_release");
         fs::remove_dir_all(path).unwrap();
     }
     #[test]
@@ -1145,8 +1141,27 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
-    /// Worker entry for `multiprocess_lock_and_replay`: does nothing unless
-    /// the parent spawned this test binary with the journal env set.
+    fn run_journal_child(dir: &Path, mode: &str) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "operations::tests::journal_child_worker",
+                "--test-threads=1",
+            ])
+            .env("MEMBRANE_JOURNAL_CHILD_DIR", dir)
+            .env("MEMBRANE_JOURNAL_CHILD_MODE", mode)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "journal child {mode}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Worker entry for journal lock fixtures. It is inert unless the parent
+    /// selected it explicitly and set the fixture environment.
     #[test]
     fn journal_child_worker() {
         let Ok(dir) = std::env::var("MEMBRANE_JOURNAL_CHILD_DIR") else {
@@ -1154,90 +1169,88 @@ mod tests {
         };
         let mode = std::env::var("MEMBRANE_JOURNAL_CHILD_MODE").unwrap();
         let j = OperationJournal::new(PathBuf::from(dir));
+        let record = |i: i64| Record::Sever {
+            scope: format!("child-{i}"),
+            reason: "stress".into(),
+            at: i,
+        };
         match mode.as_str() {
+            "same_process_release" => {
+                j.records()
+                    .expect("first journal acquires the instance lock");
+                let second = OperationJournal::new(j.path.clone());
+                let err = second
+                    .records()
+                    .expect_err("second journal must be excluded while the first is open");
+                assert!(
+                    matches!(&err, GateError::Connector(msg) if msg.starts_with("journal failed closed: instance journal already locked:")),
+                    "expected lock contention, got {err}"
+                );
+                drop(j);
+                second
+                    .records()
+                    .expect("dropping the first journal lets the second acquire the lock");
+            }
+            "contend" => {
+                let err = j
+                    .append(record(0))
+                    .expect_err("another process must not append while the parent holds the lock");
+                assert!(
+                    matches!(&err, GateError::Connector(msg) if msg.starts_with("journal failed closed: instance journal already locked:")),
+                    "expected lock contention, got {err}"
+                );
+            }
             "append" => {
-                let tag = std::env::var("MEMBRANE_JOURNAL_CHILD_TAG").unwrap();
                 for i in 0..20i64 {
-                    j.append(Record::Sever {
-                        scope: format!("{tag}-{i}"),
-                        reason: "stress".into(),
-                        at: i,
-                    })
-                    .unwrap();
+                    j.append(record(i)).unwrap();
                 }
             }
-            // Success means the replayed reservation was REFUSED.
-            "replay" => std::process::exit(
-                if j.reserve("caller-mp", &op_request("op-shared")).is_ok() {
-                    1
-                } else {
-                    0
-                },
-            ),
-            _ => std::process::exit(2),
+            "replay" => {
+                let err = j
+                    .reserve("caller-mp", &op_request("op-shared"))
+                    .expect_err("the reservation must survive process handover");
+                assert!(
+                    matches!(&err, GateError::Connector(msg) if msg == "journal failed closed: operation already reserved; never automatically retry"),
+                    "expected duplicate reservation, got {err}"
+                );
+            }
+            _ => panic!("unknown journal fixture mode: {mode}"),
         }
     }
 
-    /// Six processes race the same journal: exactly one holds the instance
-    /// lock and writes; the rest fail closed. After the holder exits the lock
-    /// is free, the chain is intact and single-origin, and a later process
-    /// cannot replay a consumed reservation.
+    /// Exclude other processes while a known holder is alive, then verify
+    /// handover preserves the chain and a reservation cannot be replayed.
     #[test]
     fn multiprocess_lock_and_replay() {
         if std::env::var_os("MEMBRANE_JOURNAL_CHILD_DIR").is_some() {
             return;
         }
         let dir = directory();
-        let exe = std::env::current_exe().unwrap();
-        let spawn = |mode: &str, tag: &str| {
-            std::process::Command::new(&exe)
-                .args(["journal_child_worker", "--test-threads=1"])
-                .env("MEMBRANE_JOURNAL_CHILD_DIR", &dir)
-                .env("MEMBRANE_JOURNAL_CHILD_TAG", tag)
-                .env("MEMBRANE_JOURNAL_CHILD_MODE", mode)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .unwrap()
-        };
-        let mut children: Vec<_> = (0..6)
-            .map(|n| spawn("append", &format!("child{n}")))
-            .collect();
-        let mut ok = 0;
-        for child in &mut children {
-            if child.wait().unwrap().success() {
-                ok += 1;
-            }
-        }
-        assert_eq!(ok, 1, "exactly one process may hold the instance lock");
-
-        // The holder exited and released the lock: the chain is intact,
-        // carries exactly the winner's 20 records, and accepts new writes.
-        let winner_records = {
-            let j = OperationJournal::new(dir.clone());
-            j.append(Record::Sever {
-                scope: "parent".into(),
-                reason: "handover".into(),
-                at: 99,
-            })
+        // Hold the lock across every attempt, independent of when a child is
+        // scheduled. Counting successful exits from a race can count two
+        // successive holders even when they never hold the lock together.
+        let holder = OperationJournal::new(dir.clone());
+        holder
+            .reserve("caller-mp", &op_request("op-shared"))
             .unwrap();
-            let records = j.records().unwrap();
-            assert_eq!(records.len(), 21);
-            j.reserve("caller-mp", &op_request("op-shared")).unwrap();
-            records
-        };
-        let scopes: std::collections::BTreeSet<String> = winner_records[..20]
-            .iter()
-            .map(|r| match r {
-                Record::Sever { scope, .. } => scope.rsplit_once('-').unwrap().0.to_string(),
-                _ => panic!("unexpected record kind"),
-            })
-            .collect();
-        assert_eq!(scopes.len(), 1, "records from more than one process");
+        for _ in 0..6 {
+            run_journal_child(&dir, "contend");
+        }
+        assert_eq!(holder.records().unwrap().len(), 1);
+        drop(holder);
 
-        // Replay across processes: the consumed reservation is refused.
-        let status = spawn("replay", "replay").wait().unwrap();
-        assert!(status.success(), "replayed reservation must be refused");
+        run_journal_child(&dir, "append");
+        run_journal_child(&dir, "replay");
+        let reopened = OperationJournal::new(dir.clone());
+        let records = reopened.records().unwrap();
+        assert_eq!(records.len(), 21);
+        assert!(matches!(&records[0], Record::Intent { caller, request, .. }
+            if caller == "caller-mp" && request.operation_id.as_deref() == Some("op-shared")));
+        for (i, record) in records[1..].iter().enumerate() {
+            assert!(matches!(record, Record::Sever { scope, at, .. }
+                if scope == &format!("child-{i}") && *at == i as i64));
+        }
+        drop(reopened);
         fs::remove_dir_all(dir).unwrap();
     }
 
