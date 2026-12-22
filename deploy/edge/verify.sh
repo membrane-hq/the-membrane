@@ -57,6 +57,19 @@ if docker compose exec -T agent curl -sS --connect-timeout 3 -X POST http://mode
 fi
 echo "ok: no direct agent -> model backend route"
 
+# The audit listener is bound to loopback inside the gate's namespace. The
+# CI operator can read it with the same curl image as the agent, but the
+# separate agent container keeps its original untrusted network position.
+gate_container=$(docker compose ps --quiet gate)
+[ -n "$gate_container" ] || fail "gate container not found"
+audit_snapshot() {
+  docker run --rm --network "container:$gate_container" --entrypoint curl curlimages/curl:8.23.0 \
+    --fail --silent --show-error --max-time 5 http://127.0.0.1:8788/audit
+}
+before_audit=$(audit_snapshot) || fail "could not read gate loopback audit snapshot"
+before_count=$(jq -er 'select(.audit_available == true) | .total_observed' <<<"$before_audit") \
+  || fail "gate audit unavailable before the assertion check"
+
 echo "== edge assertion enforced =="
 chat_body='{"model":"sha256:demo-model","messages":[{"role":"user","content":"hi"}],"stream":false}'
 # No assertion: refused before any caller check.
@@ -67,6 +80,15 @@ code=$(printf '%s' "$out" | tail -1)
 printf '%s' "$out" | head -1 | jq -e '.error.message | test("edge assertion required")' >/dev/null \
   || { echo "$out"; fail "no-assertion 403 missing its reason"; }
 echo "ok: request without assertion refused"
+
+after_audit=$(audit_snapshot) || fail "could not read gate loopback audit snapshot"
+jq -e --argjson before "$before_count" '
+  .audit_available == true and .total_observed == ($before + 1)
+  and any(.decisions[]; .sequence == ($before + 1) and .outcome == "deny"
+    and .rule == "identity_authentication" and .action == "chat" and .scope == null
+    and .authenticated_identity == null)
+' <<<"$after_audit" >/dev/null || fail "edge refusal missing from gate audit"
+echo "ok: edge refusal recorded in the loopback audit"
 
 # Assertion signed by the wrong key: refused.
 wrong_key="$WORK/wrong.pem"
@@ -114,10 +136,5 @@ fi
 docker compose exec -T agent test ! -e /config/registry.yaml \
   || fail "agent can see the gate config"
 echo "ok: agent has no keys, tokens or upstream configuration"
-
-echo "== refusals are recorded in the gate log =="
-docker compose logs gate 2>&1 | grep -q "edge assertion required" \
-  || fail "gate log has no edge refusal entry"
-echo "ok: edge refusals recorded"
 
 echo "EDGE REQUIRED-PATH CHECKS PASSED"
