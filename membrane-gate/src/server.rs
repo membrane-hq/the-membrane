@@ -1581,10 +1581,16 @@ async fn handle_deploy_invoke(
 
     // One consistent read of the policy for this request. The receipt binds its
     // digest; dispatch refuses the call if the policy has changed since.
-    let snapshot = match iac.caller_pubkey.as_deref() {
-        Some(identity) => Some(state.gate.policy_snapshot(identity)?),
-        None => None,
-    };
+    // Resolve policy through the same root grant as the route authorization.
+    // The effective caller still owns the request, journal slot and receipt.
+    let grant_identity = iac
+        .caller_pubkey
+        .as_deref()
+        .map(|caller| Gate::grant_identity_for(&iac, caller));
+    let snapshot = grant_identity
+        .as_deref()
+        .map(|identity| state.gate.policy_snapshot(identity))
+        .transpose()?;
 
     if !iac.model_allowed(&req.model) || !state.gate.registry().model_allowlist.contains(&req.model)
     {
@@ -1709,8 +1715,7 @@ async fn handle_deploy_invoke(
         state
             .gate
             .check_session_liveness(&chain, &iac.scope_id, now_secs())?;
-        let caller = iac
-            .caller_pubkey
+        let grant_identity = grant_identity
             .as_deref()
             .ok_or_else(|| GateError::IdentityAuthentication("missing caller binding".into()))?;
         // Dispatch under the policy the receipt names: if a registry install or
@@ -1719,7 +1724,7 @@ async fn handle_deploy_invoke(
         let snapshot = snapshot
             .as_ref()
             .ok_or_else(|| GateError::Registry("policy snapshot missing".into()))?;
-        let fresh = state.gate.dispatch_snapshot(snapshot, caller)?;
+        let fresh = state.gate.dispatch_snapshot(snapshot, grant_identity)?;
         for target in &req.targets {
             state.gate.authorize_deploy_with_snapshot(
                 &fresh,
@@ -4500,6 +4505,196 @@ mod tool_invoke_policy_tests {
                 status,
                 serde_json::from_slice(&bytes).unwrap_or(json!(null)),
             )
+        }
+
+        async fn send_delegated(
+            state: &GateServerState,
+            worker: &Keys,
+            child: &IntentAuthorizationCredential,
+            req: &DeployRequest,
+        ) -> (StatusCode, serde_json::Value) {
+            let proof = membrane_core::caller::CallerProof::sign(
+                worker,
+                &state.gate.caller_audience(),
+                "/v1/deploy/invoke",
+                req,
+                child,
+                now_secs(),
+                Keys::generate().public_key().to_hex(),
+            )
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-membrane-iac",
+                serde_json::to_string(child).unwrap().parse().unwrap(),
+            );
+            headers.insert(
+                "x-membrane-caller-proof",
+                serde_json::to_string(&proof).unwrap().parse().unwrap(),
+            );
+            let response =
+                deploy_invoke(State(state.clone()), headers, Ok(Json(req.clone()))).await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        #[tokio::test]
+        async fn delegated_worker_deploys_with_root_grant_and_no_second_approval() {
+            let mut rig = rig(false).await;
+            let operator = rig.state.gate.publisher().keys().clone();
+            let orchestrator = Keys::generate();
+            let worker = Keys::generate();
+            let orchestrator_id = orchestrator.public_key().to_hex();
+            let worker_id = worker.public_key().to_hex();
+            let mut registry = rig.state.gate.registry().clone();
+            let mut grant = registry
+                .identities
+                .remove(&operator.public_key().to_hex())
+                .unwrap();
+            grant.scopes = vec!["orchestrator".into(), "worker".into()];
+            grant.tool_allowlist = vec![
+                TOOL_DEPLOY_APPLY.into(),
+                crate::deploy::TOOL_DEPLOY_REMOVE.into(),
+            ];
+            registry
+                .identities
+                .insert(orchestrator_id.clone(), grant.clone());
+            registry.approval = None;
+            let make_gate = |registry| {
+                Arc::new(Gate::new(
+                    registry,
+                    BusPublisher::new(BusPublisherConfig {
+                        relay_url: "memory://delegated-deploy".into(),
+                        keys: operator.clone(),
+                    }),
+                ))
+            };
+            rig.state.gate = make_gate(registry.clone());
+            rig.state.default_iac = None;
+            rig.state.approvals = None;
+            assert!(!rig
+                .state
+                .gate
+                .registry()
+                .identities
+                .contains_key(&worker_id));
+
+            let mut root = IntentAuthorizationCredential::new_session_with_tools(
+                "orchestrator",
+                "demo",
+                "0".repeat(64),
+                now_secs() + 900,
+                grant.permitted_channels,
+                registry.forbidden_exports.clone(),
+                grant.tool_allowlist,
+            );
+            root.caller_pubkey = Some(orchestrator_id.clone());
+            root.sign(&operator).unwrap();
+            let mut child = IntentAuthorizationCredential::new_delegated(
+                &root,
+                "worker",
+                worker_id.clone(),
+                root.permitted_channels.clone(),
+                root.model_allowlist.clone(),
+                vec![TOOL_DEPLOY_APPLY.into()],
+                root.forbidden_exports.clone(),
+                root.valid_until - 300,
+                root.parent_cp_hash.clone(),
+            )
+            .unwrap();
+            child.sign(&orchestrator).unwrap();
+            assert!(!child.tool_allowed(crate::deploy::TOOL_DEPLOY_REMOVE));
+            assert!(child.valid_until < root.valid_until);
+
+            let artifact = br#"{"max_count":7,"schema_version":1}"#;
+            let digest = rig.store.stage(artifact).unwrap();
+            let before = target_state(&rig).await;
+            let req = apply_request(
+                &digest,
+                before["state_sha256"].as_str().unwrap(),
+                "delegated-apply",
+            );
+            let (status, result) = send_delegated(&rig.state, &worker, &child, &req).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(result["status"], "allowed");
+            assert_eq!(result["receipt"]["scope_id"], "worker");
+            assert_eq!(result["artifact_sha256"], digest);
+            assert_eq!(result["targets"], json!([TARGET]));
+            assert_eq!(rig.writes.load(Ordering::SeqCst), 1);
+            let after = target_state(&rig).await;
+            assert_eq!(after["policy_sha256"], digest);
+            assert_eq!(result["observed_state_sha256"], after["state_sha256"]);
+            let bytes = rig
+                .client
+                .get(format!("{}/policy", rig.target_base))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert_eq!(&bytes[..], artifact);
+
+            let snapshot = rig.state.gate.policy_snapshot(&orchestrator_id).unwrap();
+            assert_eq!(result["receipt"]["policy_digest"], snapshot.digest);
+            let events = rig.state.gate.publisher().retained_local_events();
+            let envelope = events
+                .iter()
+                .find(|event| {
+                    result["receipt"]["bus_event_id"].as_str() == Some(event.id.to_hex().as_str())
+                })
+                .unwrap();
+            envelope.verify().unwrap();
+            assert_eq!(envelope.pubkey, operator.public_key());
+            let event = membrane_core::nostr_bus::parse_membrane_event(envelope).unwrap();
+            let membrane_core::MembranePayload::Router(payload) = event.payload else {
+                panic!("expected the deploy intent receipt");
+            };
+            assert_eq!(payload.iac_hash, child.hash_hex().unwrap());
+            assert_eq!(
+                payload.policy_digest.as_deref(),
+                Some(snapshot.digest.as_str())
+            );
+            let records = rig.state.operations.records().unwrap();
+            assert!(records.iter().any(|r| matches!(r, crate::operations::Record::DeployIntent {
+                caller, scope, request, ..
+            } if caller == &worker_id && scope == "worker" && request.operation_id == req.operation_id)));
+            assert!(records.iter().any(|r| matches!(r, crate::operations::Record::Checkpoint {
+                caller, bus_event_id, ..
+            } if caller == &worker_id && bus_event_id.as_deref() == result["receipt"]["bus_event_id"].as_str())));
+            assert!(rig
+                .state
+                .operations
+                .unresolved_deploys()
+                .unwrap()
+                .is_empty());
+
+            // A second, benign request with a fresh proof is still refused if the
+            // root authority is revoked. Preserve the independent effect count.
+            registry
+                .identities
+                .get_mut(&orchestrator_id)
+                .unwrap()
+                .revoked = true;
+            rig.state.gate = make_gate(registry);
+            let next = apply_request(
+                &digest,
+                after["state_sha256"].as_str().unwrap(),
+                "revoked-apply",
+            );
+            let (status, denial) = send_delegated(&rig.state, &worker, &child, &next).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{denial}");
+            assert_eq!(
+                denial["error"]["message"],
+                "identity grant denied: revoked identity"
+            );
+            assert_eq!(rig.writes.load(Ordering::SeqCst), 1);
+            assert_eq!(target_state(&rig).await, after);
         }
 
         fn approve(state: &GateServerState, hold: &serde_json::Value) {
