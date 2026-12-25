@@ -34,6 +34,7 @@ permissions:
 jobs:
   images:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       matrix:
         image: ${{ (github.event_name == 'workflow_dispatch' && inputs.images == 'gate') && fromJSON('["gate"]') || fromJSON('["gate", "demo", "rollup"]') }}

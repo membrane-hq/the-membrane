@@ -8,9 +8,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   parsers:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     env:
       # rust-toolchain.toml pins the repo default; the env var beats the
       # toolchain file in rustup's precedence, so cargo-fuzz gets nightly.

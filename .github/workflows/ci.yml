@@ -5,9 +5,14 @@ on:
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -28,6 +33,7 @@ jobs:
     # Every relative link in tracked Markdown must resolve to a real file,
     # so docs never rot into 404s. Stdlib Python, no toolchain needed.
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
       - run: python3 scripts/check-links.py
@@ -35,6 +41,7 @@ jobs:
     # Fixture tests for the tested-image release path: resolving the digest
     # from green run records, promotion digest checks, and deploy ref rules.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - run: deploy/ci/test-release-path.sh
@@ -44,6 +51,7 @@ jobs:
       - run: python3 deploy/ci/test-cold-bundle.py
   containers:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       matrix:
         image: [gate, demo, rollup]
@@ -56,6 +64,7 @@ jobs:
     # without a valid edge assertion, and the authorized path must cross
     # edge, gate and backend. Keys are generated on the runner and discarded.
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
