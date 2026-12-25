@@ -5,11 +5,16 @@
 //! surfaces, restart behavior, and the gate's own replay and refusal
 //! handling on the adapter's requests.
 
-use axum::{routing::get, Json, Router};
+use axum::{
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
 use jsonwebtoken::{encode, EncodingKey, Header};
 use membrane_core::nostr_bus::{BusPublisher, BusPublisherConfig};
 use membrane_core::SessionChainState;
-use membrane_gate::github::{GitHubConnector, GitHubConnectorConfig};
+use membrane_gate::approval::{ApprovalPolicy, ApprovalStore};
+use membrane_gate::github::{GitHubConnector, GitHubConnectorConfig, TOOL_GITHUB_COMMENT};
 use membrane_gate::server::{run_gate_server, GateServerState};
 use membrane_gate::{ChannelRegistry, Gate, LlmProxy};
 use membrane_mcp::config::AdapterConfig;
@@ -40,6 +45,9 @@ struct Rig {
     gate_url: String,
     adapter_url: String,
     github_hits: Arc<AtomicUsize>,
+    comments: Arc<Mutex<Vec<Value>>>,
+    gate: Arc<Gate>,
+    approvals: Option<Arc<ApprovalStore>>,
     resource: String,
     cfg: AdapterConfig,
     caller: Keys,
@@ -102,21 +110,38 @@ fn parse_sse(body: &str) -> Value {
 }
 
 async fn start_rig() -> Rig {
+    start_rig_with_comment(false, false, false).await
+}
+
+async fn start_rig_with_comment(enabled: bool, granted: bool, holdable: bool) -> Rig {
     let guard = gate_startup_lock().lock().await;
 
     // Mock GitHub API.
     let hits = Arc::new(AtomicUsize::new(0));
     let hit_counter = hits.clone();
-    let github_app = Router::new().route(
-        "/repos/acme/pilot/issues/62",
-        get(move || {
-            let hits = hit_counter.clone();
-            async move {
-                hits.fetch_add(1, Ordering::SeqCst);
-                Json(json!({"number": 62, "state": "open", "title": "pilot issue"}))
-            }
-        }),
-    );
+    let comments = Arc::new(Mutex::new(Vec::new()));
+    let observed_comments = comments.clone();
+    let github_app = Router::new()
+        .route(
+            "/repos/acme/pilot/issues/62",
+            get(move || {
+                let hits = hit_counter.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"number": 62, "state": "open", "title": "pilot issue"}))
+                }
+            }),
+        )
+        .route(
+            "/repos/acme/pilot/issues/62/comments",
+            post(move |Json(body): Json<Value>| {
+                let comments = observed_comments.clone();
+                async move {
+                    comments.lock().await.push(body);
+                    (StatusCode::CREATED, Json(json!({"id": 17})))
+                }
+            }),
+        );
     let github_addr = free_addr();
     let github_url = format!("http://{github_addr}");
     tokio::spawn(async move {
@@ -128,8 +153,15 @@ async fn start_rig() -> Rig {
     // registry is keyed by the caller key the IAC binds.
     let operator = Keys::generate();
     let caller = Keys::generate();
+    let mut tools = vec!["github.issue.read".into()];
+    if granted {
+        tools.push(TOOL_GITHUB_COMMENT.into());
+    }
     let registry = ChannelRegistry {
-        approval: None,
+        approval: holdable.then(|| ApprovalPolicy {
+            holdable_tools: vec![TOOL_GITHUB_COMMENT.into()],
+            ttl_secs: 300,
+        }),
         identities: [(
             caller.public_key().to_hex(),
             membrane_gate::identity::IdentityGrant {
@@ -137,7 +169,7 @@ async fn start_rig() -> Rig {
                 scopes: vec!["mcp-pilot".into()],
                 permitted_channels: vec!["local-llm".into()],
                 model_allowlist: vec!["chatgpt".into()],
-                tool_allowlist: vec!["github.issue.read".into()],
+                tool_allowlist: tools.clone(),
                 github_repo_allowlist: vec!["acme/pilot".into()],
                 deploy_target_allowlist: vec![],
                 ml_dsa_pubkey: None,
@@ -166,7 +198,8 @@ async fn start_rig() -> Rig {
         ),
         keys: operator.clone(),
     });
-    let gate = Gate::new(registry, publisher);
+    let gate = Arc::new(Gate::new(registry, publisher));
+    let approvals = holdable.then(|| Arc::new(ApprovalStore::in_memory()));
     let mut iac = membrane_core::iac::IntentAuthorizationCredential::new_session_with_tools(
         "mcp-pilot",
         "chatgpt",
@@ -174,12 +207,12 @@ async fn start_rig() -> Rig {
         4_102_444_800,
         vec!["local-llm".into()],
         vec![],
-        vec!["github.issue.read".into()],
+        tools,
     );
     iac.caller_pubkey = Some(caller.public_key().to_hex());
     iac.sign(&operator).unwrap();
     let state = GateServerState {
-        gate: Arc::new(gate),
+        gate: gate.clone(),
         proxy: Arc::new(LlmProxy::new(None).with_dev_mock(true)),
         default_iac: Some(iac.clone()),
         session_chain: Arc::new(Mutex::new(SessionChainState::genesis())),
@@ -194,7 +227,7 @@ async fn start_rig() -> Rig {
         audit: Arc::new(membrane_gate::audit::AuditLog::default()),
         deploy: None,
         spend: None,
-        approvals: None,
+        approvals: approvals.clone(),
     };
     let gate_addr = free_addr();
     let gate_url = format!("http://{gate_addr}");
@@ -218,7 +251,7 @@ async fn start_rig() -> Rig {
         std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     let resource = "https://mcp.example.com/mcp";
-    let cfg = AdapterConfig {
+    let mut cfg = AdapterConfig {
         listen: free_addr(),
         public_base_url: "https://mcp.example.com".into(),
         gate: membrane_mcp::config::GateConfig {
@@ -239,6 +272,9 @@ async fn start_rig() -> Rig {
         mcp: Default::default(),
         tools: vec!["github_issue_read".into()],
     };
+    if enabled {
+        cfg.tools.push("github_comment".into());
+    }
     assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
 
     // Wait for the gate to come up, then start the adapter.
@@ -266,6 +302,9 @@ async fn start_rig() -> Rig {
         gate_url,
         adapter_url,
         github_hits: hits,
+        comments,
+        gate,
+        approvals,
         resource: resource.into(),
         cfg,
         caller,
@@ -523,4 +562,140 @@ async fn restart_leaves_no_state_behind() {
     let response = parse_sse(&body);
     assert_eq!(response["result"]["isError"], false, "{body}");
     assert_eq!(rig.github_hits.load(Ordering::SeqCst), 2);
+}
+
+fn comment_call() -> Value {
+    json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {
+        "name": "github_comment",
+        "arguments": {"owner": "acme", "repo": "pilot", "issue_number": 62,
+                      "body": "Fixture comment", "operation_id": "fixture-comment-1"}
+    }})
+}
+
+async fn comment(rig: &Rig) -> (Value, Value) {
+    let (status, _, body) = post_mcp(
+        &rig.adapter_url,
+        Some(&good_token(&rig.resource)),
+        comment_call(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let result = parse_sse(&body)["result"].clone();
+    let payload = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    (result, payload)
+}
+
+#[tokio::test]
+async fn comment_is_opt_in_and_requires_oauth_and_exact_arguments() {
+    let rig = start_rig().await;
+    let token = good_token(&rig.resource);
+    let (_, _, body) = post_mcp(
+        &rig.adapter_url,
+        Some(&token),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}),
+    )
+    .await;
+    assert_eq!(
+        parse_sse(&body)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (_, _, body) = post_mcp(&rig.adapter_url, Some(&token), comment_call()).await;
+    assert_eq!(parse_sse(&body)["error"]["code"], -32602);
+    assert!(rig.comments.lock().await.is_empty());
+    drop(rig);
+
+    let rig = start_rig_with_comment(true, true, false).await;
+    let token = good_token(&rig.resource);
+    let (_, _, body) = post_mcp(
+        &rig.adapter_url,
+        Some(&token),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}),
+    )
+    .await;
+    let result = parse_sse(&body);
+    let tools = result["result"]["tools"].as_array().unwrap();
+    assert!(tools
+        .iter()
+        .any(|t| t["name"] == "github_comment" && t["annotations"]["readOnlyHint"] == false));
+    assert_eq!(
+        post_mcp(&rig.adapter_url, None, comment_call()).await.0,
+        401
+    );
+    let mut bad = comment_call();
+    bad["params"]["arguments"]["operation_id"] = json!(" ");
+    let (_, _, body) = post_mcp(&rig.adapter_url, Some(&token), bad).await;
+    assert_eq!(parse_sse(&body)["error"]["code"], -32602);
+    assert!(rig.comments.lock().await.is_empty());
+    assert!(rig.gate.publisher().retained_local_events().is_empty());
+}
+
+#[tokio::test]
+async fn scoped_comment_writes_once_and_returns_gate_receipt() {
+    let rig = start_rig_with_comment(true, true, false).await;
+    let (result, payload) = comment(&rig).await;
+    assert_eq!(result["isError"], false);
+    assert_eq!(payload["gate_status"], 200);
+    assert_eq!(payload["result"]["gate"]["result"]["comment_id"], 17);
+    assert!(payload["result"]["evidence"]["x-membrane-cp-hash"].is_string());
+    let (result, denied) = comment(&rig).await;
+    assert_eq!(result["isError"], true);
+    assert_eq!(denied["gate_status"], 403);
+    assert_eq!(
+        *rig.comments.lock().await,
+        [json!({"body": "Fixture comment"})]
+    );
+}
+
+#[tokio::test]
+async fn comment_outside_signed_scope_is_denied_at_gate() {
+    let rig = start_rig_with_comment(true, false, false).await;
+    let (result, payload) = comment(&rig).await;
+    assert_eq!(result["isError"], true);
+    assert_eq!(payload["gate_status"], 403);
+    let events = rig.gate.publisher().retained_local_events();
+    assert!(events.iter().any(|envelope| {
+        let event = membrane_core::nostr_bus::parse_membrane_event(envelope).unwrap();
+        let membrane_core::event::MembranePayload::Generic(payload) = event.payload else {
+            return false;
+        };
+        event.event_type == membrane_core::event::EventType::ActionBlocked
+            && payload["tool_id"] == TOOL_GITHUB_COMMENT
+    }));
+    assert!(rig.comments.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn held_comment_dispatches_only_after_operator_decision_and_identical_call() {
+    let rig = start_rig_with_comment(true, false, true).await;
+    let (result, payload) = comment(&rig).await;
+    assert_eq!(result["isError"], true);
+    assert_eq!(payload["gate_status"], 202);
+    let held = &payload["result"]["gate"];
+    assert_eq!(held["status"], "held");
+    assert!(rig.comments.lock().await.is_empty());
+    let id = held["approval_id"].as_str().unwrap();
+    // Only the fixture operator holds the store. The adapter receives no approval capability.
+    rig.approvals
+        .as_ref()
+        .unwrap()
+        .decide(
+            id,
+            true,
+            "fixture-operator",
+            None,
+            chrono::Utc::now().timestamp(),
+        )
+        .unwrap();
+    assert!(rig.comments.lock().await.is_empty());
+    let (result, payload) = comment(&rig).await;
+    assert_eq!(result["isError"], false);
+    assert_eq!(payload["gate_status"], 200);
+    assert!(payload["result"]["evidence"]["x-membrane-cp-hash"].is_string());
+    assert_eq!(
+        *rig.comments.lock().await,
+        [json!({"body": "Fixture comment"})]
+    );
 }
