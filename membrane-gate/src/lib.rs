@@ -1,5 +1,6 @@
 pub use membrane_core::tls;
 pub mod jwt_verify;
+pub mod local_tools;
 pub mod oidc;
 pub mod operations;
 pub mod policy;
