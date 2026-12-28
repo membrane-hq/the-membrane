@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// MCP tool names this adapter build can serve. Anything else in `tools`
 /// fails validation, so a config can never promise a tool that does not exist.
-pub const SUPPORTED_TOOLS: [&str; 1] = ["github_issue_read"];
+pub const SUPPORTED_TOOLS: [&str; 2] = ["github_issue_read", "github_comment"];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

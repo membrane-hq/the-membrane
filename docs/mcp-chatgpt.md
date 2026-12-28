@@ -111,10 +111,10 @@ membrane-mcp check --config /etc/membrane-mcp/adapter.yaml
 signature and caller binding, and the live gate handoff. It prints every
 problem it finds and exits non-zero if there are any.
 
-The caller audience rotates with each gate process. The adapter reads it
-from the gate's health handoff at startup and re-reads it once if the gate
-rejects a proof as unauthenticated, which is the gate-restarted case. It
-never retries a call the gate refused for any other reason.
+The caller audience rotates with each gate process. A read may refresh
+its audience and retry once after a specific proof-authentication failure.
+For writes the adapter fetches the pinned audience before sending the call
+and never automatically retries a write.
 
 Start the gate first, confirm the trusted startup state, then start the
 adapter. Confirm both listeners are loopback-only before exposing any
@@ -173,9 +173,34 @@ Keep these limits explicit:
   ChatGPT's other tools or data sources.
 - An HTTP 200 from the MCP transport can still carry a held or denied gate
   result. Read `gate_status` and the receipt evidence, not the transport.
-- This build serves one tool, `github_issue_read`. A config that names
-  anything else fails validation; wider tool coverage lands with the
-  adapters that earn it.
+## Optional GitHub issue comments (source build)
+
+The registry package 0.2.0 serves `github_issue_read` only. The adapter
+source also supports `github_comment`, which maps to the gate's
+`github.comment`. Generated config stays read-only. To enable comments,
+add `github_comment` under `tools` in the reviewed adapter config. The
+MCP discovery setting does not grant access: the gate still evaluates
+its operator-signed caller credential, the current policy and repo
+allowlist, and any configured approval rule. Use a dedicated OAuth
+resource, subject and scope appropriate for the enabled tool set rather
+than granting write access to existing read-only users. Keep GitHub
+credentials at the gate.
+
+A comment takes `owner`, `repo`, `issue_number`, `body`, and a nonblank
+`operation_id` of at most 128 bytes. Use one stable ID for each logical
+write. Gate status 202 with `status: held` means no comment was sent.
+After the operator approves the exact hold through the gate, explicitly
+resubmit the identical arguments, including `operation_id`. Approval
+alone does not dispatch. For an uncertain write outcome, reconcile the
+gate's journal and the upstream issue before taking further action;
+never use a fresh ID to bypass replay protection. See the
+[GitHub connector](github-connector.md) for operation IDs and reconciliation.
+
+The integration tests cover a scoped comment with receipt evidence, a
+scope refusal with a gate-side blocked event, and a hold that dispatches
+only after approval and resubmission. They use a mock GitHub API, not a
+live GitHub write. Receipt evidence attests authorization and intent;
+inspect the upstream result separately.
 
 ## Service packaging
 
