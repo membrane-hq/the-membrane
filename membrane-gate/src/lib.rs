@@ -566,6 +566,7 @@ pub mod alarm;
 pub mod approval;
 pub mod audit;
 pub mod crossmint;
+pub mod delegation;
 #[cfg(feature = "demo")]
 pub mod demo;
 pub mod deploy;
