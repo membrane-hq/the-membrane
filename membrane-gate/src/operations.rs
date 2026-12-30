@@ -986,6 +986,7 @@ mod tests {
             targets: vec!["target-a".into()],
             expected_prior_state_sha256: "a".repeat(64),
             test_report_sha256: "b".repeat(64),
+            child_grant_id: None,
         }
     }
 
@@ -1416,6 +1417,26 @@ mod shared_use_tests {
         let reopened = OperationJournal::new(dir.clone());
         assert_eq!(reopened.shared_uses("env-1").unwrap(), 1);
         assert!(reopened.reserve_shared_use("env-1", 1, "op-b").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_siblings_cannot_both_take_the_last_use() {
+        let dir = temp_journal("race");
+        let journal = std::sync::Arc::new(OperationJournal::new(dir.clone()));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for key in ["op-a", "op-b"] {
+            let journal = journal.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                journal.reserve_shared_use("env-1", 1, key).is_ok()
+            }));
+        }
+        let granted: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(granted.iter().filter(|ok| **ok).count(), 1, "{granted:?}");
+        assert_eq!(journal.shared_uses("env-1").unwrap(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 

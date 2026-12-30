@@ -605,6 +605,74 @@ async fn deploy_invoke(
     dispatch_deploy_invoke(&state, &headers, &req, identity, None).await
 }
 
+/// A deploy call that names a child grant must satisfy that child, its
+/// envelope and the policy the gate accepts now, and it must reserve one
+/// dispatch from the envelope's shared pool. Without a child grant ID the
+/// operator's own caller-bound path is unchanged.
+fn authorize_child_grant(
+    state: &GateServerState,
+    req: &DeployRequest,
+    snapshot: Option<&crate::policy_snapshot::PolicySnapshot>,
+    caller: &str,
+    now: i64,
+) -> Result<(), GateError> {
+    let Some(child_id) = req.child_grant_id.as_deref() else {
+        return Ok(());
+    };
+    let delegation = state.delegation.as_ref().ok_or_else(|| {
+        GateError::Delegation("delegation is not configured for this gate".into())
+    })?;
+    let store = delegation.store();
+    let child = store
+        .get_child(child_id)
+        .map_err(|e| GateError::Delegation(e.to_string()))?;
+    if child.subject != caller {
+        return Err(GateError::Delegation(format!(
+            "child grant {} is bound to another caller",
+            child.child_id
+        )));
+    }
+    let envelope = store
+        .get(&child.parent_id)
+        .map_err(|e| GateError::Delegation(e.to_string()))?;
+    if store
+        .is_revoked(&envelope.envelope_id)
+        .map_err(|e| GateError::Delegation(e.to_string()))?
+    {
+        return Err(GateError::Delegation(format!(
+            "envelope {} is revoked",
+            envelope.envelope_id
+        )));
+    }
+    let snapshot = snapshot.ok_or_else(|| {
+        GateError::Delegation("no accepted policy snapshot for this caller".into())
+    })?;
+    let policy = crate::delegation::PolicyBinding {
+        digest: snapshot.digest.clone(),
+        revision: snapshot.revision,
+    };
+    let chain = crate::delegation::GrantChain::new(&envelope, &child);
+    chain
+        .validate(now, &policy)
+        .map_err(|e| GateError::Delegation(e.to_string()))?;
+    let action = crate::delegation::DeployAction::from_tool_id(&req.tool)
+        .ok_or_else(|| GateError::Delegation(format!("{} is not a deploy action", req.tool)))?;
+    for target in &req.targets {
+        chain
+            .permits(action, &req.artifact_sha256, target)
+            .map_err(|e| GateError::Delegation(e.to_string()))?;
+    }
+    // One dispatch from the envelope's pool, reserved with the operation. A
+    // sibling child finds the pool empty rather than spending it twice.
+    let operation_key = format!("{caller}:{}", req.operation_id);
+    state.operations.reserve_shared_use(
+        &child.root_budget_id,
+        envelope.max_dispatches,
+        &operation_key,
+    )?;
+    Ok(())
+}
+
 async fn dispatch_deploy_invoke(
     state: &GateServerState,
     headers: &HeaderMap,
@@ -1716,6 +1784,12 @@ async fn handle_deploy_invoke(
     let reservation = state
         .operations
         .reserve_deploy_in_scope(caller, &iac.scope_id, req)?;
+    if let Err(err) = authorize_child_grant(state, req, snapshot.as_ref(), caller, now) {
+        // Nothing has been dispatched, so the reservation closes as refused
+        // rather than staying open for reconciliation.
+        let _ = state.operations.finish_refused(&reservation);
+        return Err(err);
+    }
     let publication = state.operations.begin_publication()?;
     let outcome = state
         .gate
@@ -3148,6 +3222,7 @@ mod tool_invoke_policy_tests {
                 targets: vec!["target-a".into()],
                 expected_prior_state_sha256: "a".repeat(64),
                 test_report_sha256: "b".repeat(64),
+                child_grant_id: None,
             }
         }
 
@@ -4678,6 +4753,7 @@ mod tool_invoke_policy_tests {
                 targets: vec![TARGET.into()],
                 expected_prior_state_sha256: prior.into(),
                 test_report_sha256: "f".repeat(64),
+                child_grant_id: None,
             }
         }
 
