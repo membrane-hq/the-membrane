@@ -17,6 +17,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,7 @@ use crate::delegation::{
     MAX_GRANT_DELEGATION_DEPTH,
 };
 use crate::deploy::DEPLOY_SCHEMA_VERSION;
+use crate::operations::OperationJournal;
 
 /// Marker suffix for a revoked envelope.
 const REVOKED_SUFFIX: &str = ".revoked";
@@ -41,6 +43,8 @@ pub enum IssuanceError {
     InvalidRequest(String),
     #[error("unknown envelope: {0}")]
     UnknownEnvelope(String),
+    #[error("caller {0} is not the envelope subject")]
+    NotTheSubject(String),
     #[error("envelope is revoked: {0}")]
     EnvelopeRevoked(String),
     #[error("envelope is not live at this time: {0}")]
@@ -252,6 +256,67 @@ pub fn issue_child(
     envelope.check_child(&child)?;
     debug_assert!(envelope.max_delegation_depth <= MAX_GRANT_DELEGATION_DEPTH);
     Ok(child)
+}
+
+/// Journal-backed issuance: the reservation, the decision and the outcome
+/// record. A caller that retries the same operation ID gets the same child;
+/// a caller that reuses the ID for different constraints is refused.
+pub struct DelegationService {
+    store: EnvelopeStore,
+    operations: Arc<OperationJournal>,
+}
+
+impl DelegationService {
+    pub fn new(store: EnvelopeStore, operations: Arc<OperationJournal>) -> Self {
+        Self { store, operations }
+    }
+
+    pub fn store(&self) -> &EnvelopeStore {
+        &self.store
+    }
+
+    pub fn issue(
+        &self,
+        caller: &str,
+        scope: &str,
+        request: &DelegationRequest,
+        policy: &PolicyBinding,
+        now: i64,
+    ) -> Result<ChildGrant, IssuanceError> {
+        request.validate()?;
+        let envelope = self.store.get(&request.parent_id)?;
+        if envelope.subject != caller {
+            return Err(IssuanceError::NotTheSubject(caller.to_string()));
+        }
+        // A recorded operation is re-validated, never re-reserved: issuance has
+        // no external effect, so a replay is safe and a changed request is not.
+        if let Some(recorded) = self
+            .operations
+            .recorded_grant(caller, &request.operation_id)
+            .map_err(store_err)?
+        {
+            if recorded != *request {
+                return Err(IssuanceError::InvalidRequest(
+                    "operation ID was already used for a different delegation".into(),
+                ));
+            }
+            return issue_child(&self.store, &recorded, policy, now);
+        }
+        let path = self
+            .operations
+            .reserve_grant_in_scope(caller, scope, request)
+            .map_err(store_err)?;
+        match issue_child(&self.store, request, policy, now) {
+            Ok(child) => {
+                self.operations.finish(&path, true).map_err(store_err)?;
+                Ok(child)
+            }
+            Err(err) => {
+                self.operations.finish_refused(&path).map_err(store_err)?;
+                Err(err)
+            }
+        }
+    }
 }
 
 fn valid_id(s: &str) -> bool {
@@ -518,5 +583,182 @@ mod tests {
         let mut value = serde_json::to_value(&req).unwrap();
         value["audience"] = serde_json::json!("gate.dev");
         assert!(serde_json::from_value::<DelegationRequest>(value).is_err());
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+    use crate::delegation::MAX_DISPATCHES_PER_GRANT;
+
+    const ART: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const POLICY: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+
+    struct Fixture {
+        _dir: PathBuf,
+        service: DelegationService,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self._dir);
+        }
+    }
+
+    fn fixture() -> Fixture {
+        let base = std::env::temp_dir().join(format!(
+            "membrane-delegation-service-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = EnvelopeStore::open(base.join("envelopes")).unwrap();
+        store.install(&envelope()).unwrap();
+        let journal = Arc::new(OperationJournal::new(base.join("operations")));
+        Fixture {
+            _dir: base,
+            service: DelegationService::new(store, journal),
+        }
+    }
+
+    fn envelope() -> OperatorEnvelope {
+        OperatorEnvelope {
+            schema_version: DEPLOY_SCHEMA_VERSION,
+            envelope_id: "env-1".into(),
+            issuer: "operator".into(),
+            subject: "orchestrator".into(),
+            delegate_to: "worker".into(),
+            audience: "gate.prod".into(),
+            actions: vec![DeployAction::Apply],
+            artifacts: vec![ART.into()],
+            targets: vec!["target-a".into(), "target-b".into()],
+            not_before: 1_000,
+            expires_at: 1_600,
+            max_dispatches: 1,
+            max_delegation_depth: 1,
+            policy_digest: POLICY.into(),
+            policy_revision: 7,
+        }
+    }
+
+    fn request() -> DelegationRequest {
+        DelegationRequest {
+            schema_version: DEPLOY_SCHEMA_VERSION,
+            operation_id: "deleg-1".into(),
+            parent_id: "env-1".into(),
+            subject: "worker".into(),
+            actions: vec![DeployAction::Apply],
+            artifacts: vec![ART.into()],
+            targets: vec!["target-a".into()],
+            not_before: 1_000,
+            expires_at: 1_400,
+            max_dispatches: 1,
+        }
+    }
+
+    fn policy() -> PolicyBinding {
+        PolicyBinding {
+            digest: POLICY.into(),
+            revision: 7,
+        }
+    }
+
+    fn journal_lines(f: &Fixture) -> usize {
+        let path = f._dir.join("operations").join("journal.jsonl");
+        fs::read_to_string(path)
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn issuance_reserves_and_closes_one_operation() {
+        let f = fixture();
+        let child = f
+            .service
+            .issue("orchestrator", "delegation", &request(), &policy(), 1_200)
+            .unwrap();
+        assert_eq!(child.child_id, "env-1-deleg-1");
+        // One intent plus one outcome.
+        assert_eq!(journal_lines(&f), 2);
+        assert!(f.service.operations.unresolved_grants().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_replay_returns_the_same_child_without_new_journal_records() {
+        let f = fixture();
+        let first = f
+            .service
+            .issue("orchestrator", "delegation", &request(), &policy(), 1_200)
+            .unwrap();
+        let before = journal_lines(&f);
+        let again = f
+            .service
+            .issue("orchestrator", "delegation", &request(), &policy(), 1_250)
+            .unwrap();
+        assert_eq!(first, again);
+        assert_eq!(journal_lines(&f), before);
+    }
+
+    #[test]
+    fn reusing_an_operation_id_for_different_constraints_is_refused() {
+        let f = fixture();
+        f.service
+            .issue("orchestrator", "delegation", &request(), &policy(), 1_200)
+            .unwrap();
+        let mut changed = request();
+        changed.targets = vec!["target-b".into()];
+        assert!(matches!(
+            f.service
+                .issue("orchestrator", "delegation", &changed, &policy(), 1_200),
+            Err(IssuanceError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn a_caller_that_is_not_the_envelope_subject_is_refused() {
+        let f = fixture();
+        assert!(matches!(
+            f.service
+                .issue("worker", "delegation", &request(), &policy(), 1_200),
+            Err(IssuanceError::NotTheSubject(_))
+        ));
+        assert_eq!(journal_lines(&f), 0);
+    }
+
+    #[test]
+    fn a_refused_delegation_closes_the_operation_as_refused() {
+        let f = fixture();
+        let mut wider = request();
+        wider.max_dispatches = MAX_DISPATCHES_PER_GRANT;
+        assert!(matches!(
+            f.service
+                .issue("orchestrator", "delegation", &wider, &policy(), 1_200),
+            Err(IssuanceError::Delegation(_))
+        ));
+        assert_eq!(journal_lines(&f), 2);
+        assert!(f.service.operations.unresolved_grants().unwrap().is_empty());
+        // The replay still refuses: the recorded request is re-validated.
+        assert!(matches!(
+            f.service
+                .issue("orchestrator", "delegation", &wider, &policy(), 1_300),
+            Err(IssuanceError::Delegation(_))
+        ));
+        assert_eq!(journal_lines(&f), 2);
+    }
+
+    #[test]
+    fn a_revocation_between_issuance_and_replay_stops_the_replay() {
+        let f = fixture();
+        f.service
+            .issue("orchestrator", "delegation", &request(), &policy(), 1_200)
+            .unwrap();
+        f.service.store().revoke("env-1", 1_250).unwrap();
+        assert!(matches!(
+            f.service
+                .issue("orchestrator", "delegation", &request(), &policy(), 1_260),
+            Err(IssuanceError::EnvelopeRevoked(_))
+        ));
     }
 }
