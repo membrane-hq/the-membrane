@@ -43,6 +43,14 @@ pub enum Record {
         scope: String,
         request: DelegationRequest,
     },
+    /// One dispatch reserved from an envelope's shared pool. Sibling children
+    /// spend the same pool, so the count of these records for a root budget is
+    /// the authority that remains. A reservation is never released
+    /// automatically: an uncertain operation keeps its use, like a deploy.
+    SharedUse {
+        root_budget_id: String,
+        key: String,
+    },
     Outcome {
         key: String,
         state: String,
@@ -402,6 +410,63 @@ impl OperationJournal {
         })?;
         Ok(self.path.join(key))
     }
+    /// Reserve one dispatch from an envelope's shared pool, atomically with the
+    /// operation that will spend it. Every child of an envelope draws on the
+    /// same pool, so sibling fan-out cannot exceed the operator's total. A
+    /// repeat for the same operation key is idempotent: the use is already
+    /// held, and it is never released automatically.
+    pub fn reserve_shared_use(
+        &self,
+        root_budget_id: &str,
+        max_dispatches: u32,
+        operation_key: &str,
+    ) -> Result<(), GateError> {
+        if root_budget_id.is_empty() || operation_key.is_empty() {
+            return Err(failure("shared use requires a budget and an operation"));
+        }
+        let _writer = self.writer.lock().map_err(|_| failure("poisoned writer"))?;
+        let mut used = 0u32;
+        for record in self.records_inner()? {
+            if let Record::SharedUse {
+                root_budget_id: budget,
+                key,
+            } = record
+            {
+                if budget != root_budget_id {
+                    continue;
+                }
+                if key == operation_key {
+                    return Ok(());
+                }
+                used = used.saturating_add(1);
+            }
+        }
+        if used >= max_dispatches {
+            return Err(failure("shared dispatch pool exhausted"));
+        }
+        self.append_inner(Record::SharedUse {
+            root_budget_id: root_budget_id.to_string(),
+            key: operation_key.to_string(),
+        })
+    }
+
+    /// Dispatches already reserved from an envelope's pool.
+    pub fn shared_uses(&self, root_budget_id: &str) -> Result<u32, GateError> {
+        let mut used = 0u32;
+        for record in self.records()? {
+            if let Record::SharedUse {
+                root_budget_id: budget,
+                ..
+            } = record
+            {
+                if budget == root_budget_id {
+                    used = used.saturating_add(1);
+                }
+            }
+        }
+        Ok(used)
+    }
+
     /// The delegation request already recorded for this caller and operation
     /// ID, if any. Issuance is local and idempotent, so a replay re-validates
     /// the recorded request instead of minting a second grant.
@@ -1285,5 +1350,81 @@ mod tests {
         assert!(j.records().is_err());
         drop(j);
         fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod shared_use_tests {
+    use super::*;
+
+    fn temp_journal(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "membrane-shared-use-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn a_pool_admits_exactly_its_budget() {
+        let dir = temp_journal("budget");
+        let journal = OperationJournal::new(dir.clone());
+        journal.reserve_shared_use("env-1", 1, "op-a").unwrap();
+        assert_eq!(journal.shared_uses("env-1").unwrap(), 1);
+        // A sibling child draws on the same pool and finds it empty.
+        let err = journal.reserve_shared_use("env-1", 1, "op-b").unwrap_err();
+        assert!(err.to_string().contains("exhausted"), "{err}");
+        assert_eq!(journal.shared_uses("env-1").unwrap(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_retry_of_the_same_operation_does_not_spend_twice() {
+        let dir = temp_journal("retry");
+        let journal = OperationJournal::new(dir.clone());
+        journal.reserve_shared_use("env-1", 2, "op-a").unwrap();
+        journal.reserve_shared_use("env-1", 2, "op-a").unwrap();
+        assert_eq!(journal.shared_uses("env-1").unwrap(), 1);
+        journal.reserve_shared_use("env-1", 2, "op-b").unwrap();
+        assert_eq!(journal.shared_uses("env-1").unwrap(), 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn separate_envelopes_keep_separate_pools() {
+        let dir = temp_journal("separate");
+        let journal = OperationJournal::new(dir.clone());
+        journal.reserve_shared_use("env-1", 1, "op-a").unwrap();
+        journal.reserve_shared_use("env-2", 1, "op-b").unwrap();
+        assert_eq!(journal.shared_uses("env-1").unwrap(), 1);
+        assert_eq!(journal.shared_uses("env-2").unwrap(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_spent_use_survives_a_restart() {
+        let dir = temp_journal("restart");
+        {
+            let journal = OperationJournal::new(dir.clone());
+            journal.reserve_shared_use("env-1", 1, "op-a").unwrap();
+        }
+        // A fresh instance on the same directory, as after a crash: capacity
+        // must not reappear.
+        let reopened = OperationJournal::new(dir.clone());
+        assert_eq!(reopened.shared_uses("env-1").unwrap(), 1);
+        assert!(reopened.reserve_shared_use("env-1", 1, "op-b").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_use_needs_a_budget_and_an_operation() {
+        let dir = temp_journal("empty");
+        let journal = OperationJournal::new(dir.clone());
+        assert!(journal.reserve_shared_use("", 1, "op-a").is_err());
+        assert!(journal.reserve_shared_use("env-1", 1, "").is_err());
+        let _ = fs::remove_dir_all(dir);
     }
 }
