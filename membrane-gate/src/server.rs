@@ -2297,6 +2297,144 @@ mod tool_invoke_policy_tests {
             .contains("operator bearer token required"));
     }
 
+    mod grants_delegate_tests {
+        use super::*;
+        use crate::delegation::{DeployAction, OperatorEnvelope};
+        use crate::delegation_issue::{DelegationRequest, DelegationService, EnvelopeStore};
+        use crate::operations::OperationJournal;
+
+        const ART: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+        fn temp_dir() -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(Keys::generate().public_key().to_hex());
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn envelope_for(
+            state: &GateServerState,
+            caller: &str,
+            snapshot_digest: &str,
+            rev: u64,
+        ) -> OperatorEnvelope {
+            let _ = state;
+            OperatorEnvelope {
+                schema_version: crate::deploy::DEPLOY_SCHEMA_VERSION,
+                envelope_id: "env-1".into(),
+                issuer: "operator".into(),
+                subject: caller.into(),
+                delegate_to: "worker-1".into(),
+                audience: "gate".into(),
+                actions: vec![DeployAction::Apply],
+                artifacts: vec![ART.into()],
+                targets: vec!["target-a".into()],
+                not_before: now_secs() - 60,
+                expires_at: now_secs() + 600,
+                max_dispatches: 1,
+                max_delegation_depth: 1,
+                policy_digest: snapshot_digest.into(),
+                policy_revision: rev,
+            }
+        }
+
+        fn request(target: &str) -> DelegationRequest {
+            DelegationRequest {
+                schema_version: crate::deploy::DEPLOY_SCHEMA_VERSION,
+                operation_id: "deleg-1".into(),
+                parent_id: "env-1".into(),
+                subject: "worker-1".into(),
+                actions: vec![DeployAction::Apply],
+                artifacts: vec![ART.into()],
+                targets: vec![target.into()],
+                not_before: now_secs() - 30,
+                expires_at: now_secs() + 300,
+                max_dispatches: 1,
+            }
+        }
+
+        async fn send(
+            state: &GateServerState,
+            req: &DelegationRequest,
+        ) -> (StatusCode, serde_json::Value) {
+            let proof = membrane_core::caller::CallerProof::sign(
+                state.gate.publisher().keys(),
+                &state.gate.caller_audience(),
+                "/v1/grants/delegate",
+                req,
+                state.default_iac.as_ref().unwrap(),
+                now_secs(),
+                Keys::generate().public_key().to_hex(),
+            )
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-membrane-caller-proof",
+                serde_json::to_string(&proof).unwrap().parse().unwrap(),
+            );
+            let response =
+                grants_delegate(State(state.clone()), headers, Ok(Json(req.clone()))).await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(json!(null)),
+            )
+        }
+
+        fn wired_state() -> (GateServerState, std::path::PathBuf) {
+            let dir = temp_dir();
+            let (mut state, _) = test_state(vec![], vec![]);
+            let caller = state.gate.publisher_pubkey_hex();
+            let snapshot = state.gate.policy_snapshot(&caller).unwrap();
+            let store = EnvelopeStore::open(dir.join("envelopes")).unwrap();
+            store
+                .install(&envelope_for(
+                    &state,
+                    &caller,
+                    &snapshot.digest,
+                    snapshot.revision,
+                ))
+                .unwrap();
+            let operations = Arc::new(OperationJournal::new(dir.join("journal")));
+            state.operations = operations.clone();
+            state.delegation = Some(Arc::new(DelegationService::new(store, operations)));
+            (state, dir)
+        }
+
+        #[tokio::test]
+        async fn an_envelope_subject_can_issue_a_child_without_an_approval() {
+            let (state, dir) = wired_state();
+            let (status, body) = send(&state, &request("target-a")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["child_id"], "env-1-deleg-1");
+            assert_eq!(body["subject"], "worker-1");
+            assert_eq!(body["targets"][0], "target-a");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[tokio::test]
+        async fn a_request_outside_the_envelope_is_refused() {
+            let (state, dir) = wired_state();
+            let (status, body) = send(&state, &request("target-b")).await;
+            assert_ne!(status, StatusCode::OK, "{body}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[tokio::test]
+        async fn an_unconfigured_gate_refuses_the_route() {
+            let (mut state, _) = test_state(vec![], vec![]);
+            state.delegation = None;
+            let (status, body) = send(&state, &request("target-a")).await;
+            assert_ne!(status, StatusCode::OK, "{body}");
+            assert!(body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not configured"));
+        }
+    }
+
     fn test_state(
         tools: Vec<String>,
         repos: Vec<String>,
