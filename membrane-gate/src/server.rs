@@ -5066,6 +5066,130 @@ mod tool_invoke_policy_tests {
         }
 
         #[tokio::test]
+        async fn sibling_children_cannot_both_spend_the_last_dispatch() {
+            use crate::delegation::{ChildGrant, DeployAction, OperatorEnvelope};
+            use crate::delegation_issue::{DelegationService, EnvelopeStore};
+
+            let rig = rig(false).await;
+            let artifact =
+                serde_json::to_vec(&json!({"max_count": 7, "schema_version": 1})).unwrap();
+            let digest = rig.store.stage(&artifact).unwrap();
+            let prior = target_state(&rig).await["state_sha256"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // This caller holds the deploy tool grant, so nothing is held: the
+            // only thing that can stop a sibling is the shared pool.
+            let mut state = rig.state.clone();
+            let caller = state
+                .default_iac
+                .as_ref()
+                .unwrap()
+                .caller_pubkey
+                .clone()
+                .unwrap();
+            let mut registry = state.gate.registry().clone();
+            for grant in registry.identities.values_mut() {
+                grant.tool_allowlist = vec![TOOL_DEPLOY_APPLY.into()];
+            }
+            state.gate = Arc::new(Gate::new(
+                registry,
+                BusPublisher::new(BusPublisherConfig {
+                    relay_url: "memory://delegation-fanout".into(),
+                    keys: state.gate.publisher().keys().clone(),
+                }),
+            ));
+
+            let snapshot = state.gate.policy_snapshot(&caller).unwrap();
+            let store = EnvelopeStore::open(rig.store_dir.join("envelopes")).unwrap();
+            let envelope = OperatorEnvelope {
+                schema_version: DEPLOY_SCHEMA_VERSION,
+                envelope_id: "env-race".into(),
+                issuer: "operator".into(),
+                subject: "orchestrator".into(),
+                delegate_to: caller.clone(),
+                audience: "gate".into(),
+                actions: vec![DeployAction::Apply],
+                artifacts: vec![digest.clone()],
+                targets: vec![TARGET.into()],
+                not_before: now_secs() - 60,
+                expires_at: now_secs() + 600,
+                // One dispatch for the whole envelope: two children, one slot.
+                max_dispatches: 1,
+                max_delegation_depth: 1,
+                policy_digest: snapshot.digest.clone(),
+                policy_revision: snapshot.revision,
+            };
+            store.install(&envelope).unwrap();
+            for child_id in ["child-a", "child-b"] {
+                store
+                    .install_child(&ChildGrant {
+                        schema_version: DEPLOY_SCHEMA_VERSION,
+                        child_id: child_id.into(),
+                        parent_id: envelope.envelope_id.clone(),
+                        parent_hash: envelope.hash_hex(),
+                        issuer: envelope.subject.clone(),
+                        subject: caller.clone(),
+                        audience: envelope.audience.clone(),
+                        actions: vec![DeployAction::Apply],
+                        artifacts: vec![digest.clone()],
+                        targets: vec![TARGET.into()],
+                        not_before: now_secs() - 60,
+                        expires_at: now_secs() + 300,
+                        max_dispatches: 1,
+                        delegation_depth_remaining: 0,
+                        root_budget_id: envelope.envelope_id.clone(),
+                        policy_digest: snapshot.digest.clone(),
+                        policy_revision: snapshot.revision,
+                    })
+                    .unwrap();
+            }
+            state.delegation = Some(Arc::new(DelegationService::new(
+                store,
+                Arc::new(OperationJournal::new(
+                    rig.store_dir.join("delegation-journal"),
+                )),
+            )));
+
+            let mut req_a = apply_request(&digest, &prior, "op-race-a");
+            req_a.child_grant_id = Some("child-a".into());
+            let mut req_b = apply_request(&digest, &prior, "op-race-b");
+            req_b.child_grant_id = Some("child-b".into());
+
+            // Both calls are held (this caller's grant does not cover the
+            // tool); approve each, then let them race on the shared pool.
+            let (held_a, held_b) = tokio::join!(send(&state, &req_a), send(&state, &req_b));
+            assert_eq!(held_a.0, StatusCode::ACCEPTED, "{held_a:?}");
+            assert_eq!(held_b.0, StatusCode::ACCEPTED, "{held_b:?}");
+            approve(&state, &held_a.1);
+            approve(&state, &held_b.1);
+
+            let (first, second) = tokio::join!(send(&state, &req_a), send(&state, &req_b));
+            let granted = [first.0, second.0]
+                .iter()
+                .filter(|status| **status == StatusCode::OK)
+                .count();
+            assert_eq!(granted, 1, "{first:?} {second:?}");
+            let refused = if first.0 == StatusCode::OK {
+                &second
+            } else {
+                &first
+            };
+            let reason = refused.1["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                reason.contains("pool exhausted"),
+                "sibling was refused for the wrong reason: {reason}"
+            );
+            // Exactly one write reached the target: the pool is what stopped
+            // the sibling, not luck in the executor.
+            assert_eq!(rig.writes.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
         async fn held_deploy_passes_recheck_and_executor_after_approval() {
             let rig = rig(false).await;
             let artifact =
