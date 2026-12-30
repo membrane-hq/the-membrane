@@ -32,6 +32,8 @@ use crate::operations::OperationJournal;
 
 /// Marker suffix for a revoked envelope.
 const REVOKED_SUFFIX: &str = ".revoked";
+/// Child grants live beside the envelopes that authorized them.
+const CHILDREN_DIR: &str = "children";
 /// Envelope records are small; refuse anything that is not.
 const MAX_ENVELOPE_BYTES: u64 = 64 * 1024;
 
@@ -70,6 +72,59 @@ impl EnvelopeStore {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    fn children_dir(&self) -> Result<PathBuf, IssuanceError> {
+        let dir = self.root.join(CHILDREN_DIR);
+        fs::create_dir_all(&dir).map_err(|e| IssuanceError::Store(e.to_string()))?;
+        Ok(dir)
+    }
+
+    fn child_path(&self, child_id: &str) -> Result<PathBuf, IssuanceError> {
+        if !valid_id(child_id) {
+            return Err(IssuanceError::InvalidRequest(format!(
+                "not a child grant ID: {child_id}"
+            )));
+        }
+        Ok(self.children_dir()?.join(format!("{child_id}.json")))
+    }
+
+    /// Persist an issued child. An existing record is never replaced: a
+    /// different child under the same ID would mean the operation ID was
+    /// reused, which issuance already refuses.
+    pub fn install_child(&self, child: &ChildGrant) -> Result<(), IssuanceError> {
+        child.validate()?;
+        let path = self.child_path(&child.child_id)?;
+        if path.exists() {
+            if self.get_child(&child.child_id)? == *child {
+                return Ok(());
+            }
+            return Err(IssuanceError::Store(format!(
+                "child {} is already recorded with different contents",
+                child.child_id
+            )));
+        }
+        write_atomic(&path, &serde_json::to_vec_pretty(child).map_err(store_err)?)
+    }
+
+    pub fn get_child(&self, child_id: &str) -> Result<ChildGrant, IssuanceError> {
+        let path = self.child_path(child_id)?;
+        let meta = fs::metadata(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                IssuanceError::UnknownEnvelope(format!("child {child_id}"))
+            }
+            _ => IssuanceError::Store(e.to_string()),
+        })?;
+        if meta.len() > MAX_ENVELOPE_BYTES {
+            return Err(IssuanceError::Store(format!(
+                "child {child_id} exceeds {MAX_ENVELOPE_BYTES} bytes"
+            )));
+        }
+        let bytes = fs::read(&path).map_err(store_err)?;
+        let child: ChildGrant = serde_json::from_slice(&bytes)
+            .map_err(|e| IssuanceError::Store(format!("child {child_id}: {e}")))?;
+        child.validate()?;
+        Ok(child)
     }
 
     fn record_path(&self, envelope_id: &str) -> Result<PathBuf, IssuanceError> {
@@ -300,7 +355,9 @@ impl DelegationService {
                     "operation ID was already used for a different delegation".into(),
                 ));
             }
-            return issue_child(&self.store, &recorded, policy, now);
+            let child = issue_child(&self.store, &recorded, policy, now)?;
+            self.store.install_child(&child)?;
+            return Ok(child);
         }
         let path = self
             .operations
@@ -308,6 +365,10 @@ impl DelegationService {
             .map_err(store_err)?;
         match issue_child(&self.store, request, policy, now) {
             Ok(child) => {
+                // The child is durable before the reservation closes, so a
+                // crash between the two leaves a record to reconcile against
+                // rather than a grant nobody can find.
+                self.store.install_child(&child)?;
                 self.operations.finish(&path, true).map_err(store_err)?;
                 Ok(child)
             }
@@ -746,6 +807,48 @@ mod service_tests {
             Err(IssuanceError::Delegation(_))
         ));
         assert_eq!(journal_lines(&f), 2);
+    }
+
+    #[test]
+    fn an_issued_child_is_persisted_and_readable() {
+        let f = fixture();
+        let child = f
+            .service
+            .issue("orchestrator", "delegation", &request(), &policy(), 1_200)
+            .unwrap();
+        let stored = f.service.store().get_child("env-1-deleg-1").unwrap();
+        assert_eq!(stored, child);
+        assert_eq!(stored.parent_hash, envelope().hash_hex());
+    }
+
+    #[test]
+    fn a_child_record_is_never_silently_replaced() {
+        let f = fixture();
+        let child = f
+            .service
+            .issue("orchestrator", "delegation", &request(), &policy(), 1_200)
+            .unwrap();
+        f.service.store().install_child(&child).unwrap();
+        let mut different = child.clone();
+        different.max_dispatches = 2;
+        assert!(matches!(
+            f.service.store().install_child(&different),
+            Err(IssuanceError::Store(_))
+        ));
+        assert_eq!(f.service.store().get_child("env-1-deleg-1").unwrap(), child);
+    }
+
+    #[test]
+    fn an_unknown_or_traversing_child_id_is_refused() {
+        let f = fixture();
+        assert!(matches!(
+            f.service.store().get_child("env-1-missing"),
+            Err(IssuanceError::UnknownEnvelope(_))
+        ));
+        assert!(matches!(
+            f.service.store().get_child("../envelopes/env-1"),
+            Err(IssuanceError::InvalidRequest(_))
+        ));
     }
 
     #[test]
