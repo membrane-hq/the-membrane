@@ -1289,15 +1289,31 @@ async fn gate_start(
         proxy,
         default_iac: Some(default_iac),
         session_chain: Arc::new(tokio::sync::Mutex::new(session_chain)),
-        operations,
+        operations: operations.clone(),
         github: Arc::new(GitHubConnector::new(github_cfg)),
         deploy: deploy_connector_from_env()?,
         audit: Arc::new(membrane_gate::audit::AuditLog::default()),
         spend: membrane_gate::routstr::SpendService::from_env()?.map(Arc::new),
         approvals,
+        delegation: delegation_service_from_env(operations.clone())?,
     };
 
     run_gate_server(state, listen).await
+}
+
+/// Delegation wiring from trusted operator configuration. The envelope
+/// directory comes from env; with none set the delegation route fails closed.
+fn delegation_service_from_env(
+    operations: Arc<membrane_gate::operations::OperationJournal>,
+) -> anyhow::Result<Option<Arc<membrane_gate::delegation_issue::DelegationService>>> {
+    let Some(dir) = std::env::var_os("MEMBRANE_DELEGATION_DIR") else {
+        return Ok(None);
+    };
+    let store = membrane_gate::delegation_issue::EnvelopeStore::open(dir)
+        .map_err(|e| anyhow::anyhow!("delegation envelope store: {e}"))?;
+    Ok(Some(Arc::new(
+        membrane_gate::delegation_issue::DelegationService::new(store, operations),
+    )))
 }
 
 /// Deploy connector wiring from trusted operator configuration. Targets and

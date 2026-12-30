@@ -51,6 +51,9 @@ pub struct GateServerState {
     pub spend: Option<Arc<crate::routstr::SpendService>>,
     /// Approval gates. None means out-of-scope tool calls are blocked, never held.
     pub approvals: Option<Arc<crate::approval::ApprovalStore>>,
+    /// Gate-mediated delegation. None means the delegation route fails closed,
+    /// exactly like an unconfigured deploy connector.
+    pub delegation: Option<Arc<crate::delegation_issue::DelegationService>>,
 }
 
 pub async fn run_gate_server(state: GateServerState, listen: &str) -> anyhow::Result<()> {
@@ -86,6 +89,7 @@ pub async fn run_gate_server(state: GateServerState, listen: &str) -> anyhow::Re
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/tools/invoke", post(tools_invoke))
         .route("/v1/deploy/invoke", post(deploy_invoke))
+        .route("/v1/grants/delegate", post(grants_delegate))
         .route("/v1/spend/chat", post(spend_chat))
         .route("/v1/approvals", get(approvals_list))
         .route("/v1/approvals/{id}/decision", post(approvals_decide))
@@ -459,6 +463,68 @@ async fn hold_or_resume(
                 .await;
             }
             Some(held_response(&approval, now))
+        }
+    }
+}
+
+/// Gate-mediated delegation route. The caller authenticates as itself against
+/// this exact typed request; the operator-installed envelope decides what it
+/// may hand to a registered worker, and the gate journals the operation so a
+/// retry resolves to the same child. No approval is involved: a child is
+/// narrower authority, not new authority.
+async fn grants_delegate(
+    State(state): State<GateServerState>,
+    headers: HeaderMap,
+    request: Result<
+        Json<crate::delegation_issue::DelegationRequest>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> Response {
+    if let Some(response) = require_edge_assertion(&state, &headers, "delegate").await {
+        return response;
+    }
+    let Some(delegation) = state.delegation.clone() else {
+        let err = GateError::Registry("delegation is not configured".into());
+        record_denied(&state, &err, "delegate");
+        return gate_error_response(err);
+    };
+    let req = match request {
+        Ok(Json(req)) => req,
+        Err(rejection) => {
+            record_denied(
+                &state,
+                &GateError::Registry("invalid JSON request".into()),
+                "delegate",
+            );
+            return rejection.into_response();
+        }
+    };
+    let mut identity = None;
+    let issued: Result<crate::delegation::ChildGrant, GateError> = (|| {
+        let iac = load_iac(&headers, state.default_iac.as_ref())?;
+        let proof = load_caller_proof(&headers)?;
+        let caller = state.gate.authenticate_caller(
+            &iac,
+            &proof,
+            "/v1/grants/delegate",
+            &req,
+            now_secs(),
+        )?;
+        identity = Some(caller.clone());
+        let snapshot = state.gate.policy_snapshot(&caller)?;
+        let policy = crate::delegation::PolicyBinding {
+            digest: snapshot.digest,
+            revision: snapshot.revision,
+        };
+        delegation
+            .issue(&caller, "delegation", &req, &policy, now_secs())
+            .map_err(|e| GateError::Delegation(e.to_string()))
+    })();
+    match issued {
+        Ok(child) => (StatusCode::OK, Json(child)).into_response(),
+        Err(err) => {
+            record_denied_identity(&state, &err, "delegate", identity);
+            gate_error_response(err)
         }
     }
 }
@@ -2318,6 +2384,7 @@ mod tool_invoke_policy_tests {
             deploy: None,
             spend: None,
             approvals: None,
+            delegation: None,
         };
         (state, iac)
     }
