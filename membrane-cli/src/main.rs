@@ -105,7 +105,6 @@ static PQC_PROVISIONED: std::sync::OnceLock<ml_dsa::SigningKey<ml_dsa::MlDsa65>>
     std::sync::OnceLock::new();
 
 fn pqc_signing_key() -> Option<ml_dsa::SigningKey<ml_dsa::MlDsa65>> {
-    use ml_dsa::{KeyExport, Keypair};
     if let Some(hex) = PQC_SEED_HEX.get().and_then(|seed| seed.as_deref()) {
         // Validated at startup; cannot fail here.
         return membrane_core::signature::ml_dsa_signing_key_from_seed_hex(hex).ok();
@@ -131,9 +130,8 @@ fn pqc_key_path(nsec_path: &std::path::Path) -> std::path::PathBuf {
 /// caller can print the key an operator must publish in the bundle.
 fn provision_pqc_signing(nsec_path: Option<&std::path::Path>) -> Result<Option<String>> {
     use membrane_core::signature as sig;
-    use ml_dsa::{KeyExport, Keypair};
     if let Some(key) = pqc_signing_key() {
-        return Ok(Some(hex::encode(key.verifying_key().to_bytes().as_slice())));
+        return Ok(Some(sig::ml_dsa_verifying_key_hex(&key)));
     }
     let off = std::env::var("MEMBRANE_PQC_SIGN")
         .map(|v| v.eq_ignore_ascii_case("off"))
@@ -152,11 +150,11 @@ fn provision_pqc_signing(nsec_path: Option<&std::path::Path>) -> Result<Option<S
             .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?
     } else {
         let (key, _) = sig::generate_ml_dsa_keypair();
-        let seed = hex::encode(key.to_bytes().as_slice());
+        let seed = sig::ml_dsa_seed_hex(&key);
         write_secret(&path, &seed).with_context(|| format!("write {}", path.display()))?;
         key
     };
-    let pubkey = hex::encode(key.verifying_key().to_bytes().as_slice());
+    let pubkey = sig::ml_dsa_verifying_key_hex(&key);
     let _ = PQC_PROVISIONED.set(key);
     Ok(Some(pubkey))
 }
@@ -2559,7 +2557,6 @@ mod cli_tests {
 #[cfg(test)]
 mod pqc_default_tests {
     use super::*;
-    use ml_dsa::{KeyExport, Keypair};
 
     #[test]
     fn the_default_key_sits_beside_the_schnorr_key() {
@@ -2583,7 +2580,7 @@ mod pqc_default_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("operator.nsec.pqc");
         let (key, _) = membrane_core::signature::generate_ml_dsa_keypair();
-        let seed = hex::encode(key.to_bytes().as_slice());
+        let seed = membrane_core::signature::ml_dsa_seed_hex(&key);
         write_secret(&path, &seed).unwrap();
         #[cfg(unix)]
         {
@@ -2594,8 +2591,8 @@ mod pqc_default_tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let reloaded = membrane_core::signature::ml_dsa_signing_key_from_seed_hex(&text).unwrap();
         assert_eq!(
-            hex::encode(reloaded.verifying_key().to_bytes().as_slice()),
-            hex::encode(key.verifying_key().to_bytes().as_slice())
+            membrane_core::signature::ml_dsa_verifying_key_hex(&reloaded),
+            membrane_core::signature::ml_dsa_verifying_key_hex(&key)
         );
         // create_new refuses to clobber an existing key file.
         assert!(write_secret(&path, &seed).is_err());
