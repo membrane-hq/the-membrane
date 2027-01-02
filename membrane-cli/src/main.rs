@@ -151,7 +151,18 @@ fn provision_pqc_signing(nsec_path: Option<&std::path::Path>) -> Result<Option<S
     } else {
         let (key, _) = sig::generate_ml_dsa_keypair();
         let seed = sig::ml_dsa_seed_hex(&key);
-        write_secret(&path, &seed).with_context(|| format!("write {}", path.display()))?;
+        // A read-only config directory (containers, mounted secrets) must not
+        // stop the gate. A key that cannot be persisted cannot be published in
+        // the operator bundle either, so signing hybrid with it would add a
+        // second signature nobody can pin: fall back to classical and say so.
+        if let Err(err) = write_secret(&path, &seed) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "no ML-DSA-65 key could be provisioned; signing classical receipts until one is configured"
+            );
+            return Ok(None);
+        }
         key
     };
     let pubkey = sig::ml_dsa_verifying_key_hex(&key);
