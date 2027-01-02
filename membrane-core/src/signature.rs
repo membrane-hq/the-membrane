@@ -223,6 +223,19 @@ pub fn ml_dsa_signing_key_from_seed_hex(
     Ok(ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed))
 }
 
+/// Hex seed of an ML-DSA-65 signing key, the form
+/// [`ml_dsa_signing_key_from_seed_hex`] reloads and `keygen pqc` writes.
+pub fn ml_dsa_seed_hex(key: &ml_dsa::SigningKey<ml_dsa::MlDsa65>) -> String {
+    use ml_dsa::KeyExport;
+    hex::encode(key.to_bytes().as_slice())
+}
+
+/// Hex verifying key for an ML-DSA-65 signing key, the form verifiers pin.
+pub fn ml_dsa_verifying_key_hex(key: &ml_dsa::SigningKey<ml_dsa::MlDsa65>) -> String {
+    use ml_dsa::{KeyExport, Keypair};
+    hex::encode(key.verifying_key().to_bytes().as_slice())
+}
+
 /// Binds an operator's ML-DSA-65 key to its Schnorr identity. Both keys sign
 /// the same domain-separated digest, so neither key alone can rebind: an
 /// attacker holding only the Schnorr key cannot attach a PQC key of their own.

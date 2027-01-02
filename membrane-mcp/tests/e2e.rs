@@ -228,6 +228,7 @@ async fn start_rig_with_comment(enabled: bool, granted: bool, holdable: bool) ->
         deploy: None,
         spend: None,
         approvals: approvals.clone(),
+        delegation: None,
     };
     let gate_addr = free_addr();
     let gate_url = format!("http://{gate_addr}");

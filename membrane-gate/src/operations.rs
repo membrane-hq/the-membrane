@@ -1,5 +1,8 @@
 //! Single-instance, append-only journal. Corrupt/torn records block the gate.
-use crate::{deploy::DeployRequest, github::ToolInvokeRequest, GateError};
+use crate::{
+    delegation_issue::DelegationRequest, deploy::DeployRequest, github::ToolInvokeRequest,
+    GateError,
+};
 use membrane_core::{event::MembraneEvent, SessionChainState};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -30,6 +33,23 @@ pub enum Record {
         caller: String,
         scope: String,
         request: DeployRequest,
+    },
+    /// A reserved gate-mediated delegation. Same key space and lifecycle as
+    /// `Intent`; issuance has no external effect, so a replay is re-validated
+    /// rather than treated as uncertain.
+    GrantIntent {
+        key: String,
+        caller: String,
+        scope: String,
+        request: DelegationRequest,
+    },
+    /// One dispatch reserved from an envelope's shared pool. Sibling children
+    /// spend the same pool, so the count of these records for a root budget is
+    /// the authority that remains. A reservation is never released
+    /// automatically: an uncertain operation keeps its use, like a deploy.
+    SharedUse {
+        root_budget_id: String,
+        key: String,
     },
     Outcome {
         key: String,
@@ -82,6 +102,15 @@ pub struct UnresolvedDeploy {
     pub request: DeployRequest,
     pub evidence: Option<serde_json::Value>,
 }
+#[derive(Debug, Clone, Serialize)]
+pub struct UnresolvedGrant {
+    pub key: String,
+    pub caller: String,
+    pub scope: String,
+    pub state: String,
+    pub request: DelegationRequest,
+    pub evidence: Option<serde_json::Value>,
+}
 #[derive(Default, Clone)]
 pub struct Recovery {
     pub chain: SessionChainState,
@@ -119,6 +148,14 @@ impl Default for JournalCache {
             recovery: None,
         }
     }
+}
+
+/// Open reservations across every route, by kind.
+#[derive(Debug, Default)]
+struct Ledger {
+    operations: Vec<UnresolvedOperation>,
+    deploys: Vec<UnresolvedDeploy>,
+    grants: Vec<UnresolvedGrant>,
 }
 
 impl OperationJournal {
@@ -295,7 +332,7 @@ impl OperationJournal {
         if self.path.join(format!("{key}.jsonl")).exists()
             || records
                 .iter()
-                .any(|r| matches!(r, Record::Intent { key: k, .. } | Record::DeployIntent { key: k, .. } if k == &key))
+                .any(|r| matches!(r, Record::Intent { key: k, .. } | Record::DeployIntent { key: k, .. } | Record::GrantIntent { key: k, .. } if k == &key))
         {
             return Err(failure(
                 "operation already reserved; never automatically retry",
@@ -326,7 +363,7 @@ impl OperationJournal {
         let records = self.records_inner()?;
         if self.path.join(format!("{key}.jsonl")).exists()
             || records.iter().any(|r| {
-                matches!(r, Record::Intent { key: k, .. } | Record::DeployIntent { key: k, .. } if k == &key)
+                matches!(r, Record::Intent { key: k, .. } | Record::DeployIntent { key: k, .. } | Record::GrantIntent { key: k, .. } if k == &key)
             })
         {
             return Err(failure(
@@ -340,6 +377,116 @@ impl OperationJournal {
             request: req.clone(),
         })?;
         Ok(self.path.join(key))
+    }
+    /// Durably reserve a gate-mediated delegation before the child is issued.
+    /// Same (caller, operation_id) key space as the other routes, so one
+    /// operation ID is never reused across tools by the same caller.
+    pub fn reserve_grant_in_scope(
+        &self,
+        caller: &str,
+        scope: &str,
+        req: &DelegationRequest,
+    ) -> Result<PathBuf, GateError> {
+        let _writer = self.writer.lock().map_err(|_| failure("poisoned writer"))?;
+        if req.operation_id.trim().is_empty() || req.operation_id.len() > 128 {
+            return Err(failure("delegation requires operation_id (1-128 bytes)"));
+        }
+        let key = digest(&(caller, req.operation_id.as_str()))?;
+        let records = self.records_inner()?;
+        if self.path.join(format!("{key}.jsonl")).exists()
+            || records.iter().any(|r| {
+                matches!(r, Record::Intent { key: k, .. } | Record::DeployIntent { key: k, .. } | Record::GrantIntent { key: k, .. } if k == &key)
+            })
+        {
+            return Err(failure(
+                "operation already reserved; never automatically retry",
+            ));
+        }
+        self.append_inner(Record::GrantIntent {
+            key: key.clone(),
+            caller: caller.into(),
+            scope: scope.into(),
+            request: req.clone(),
+        })?;
+        Ok(self.path.join(key))
+    }
+    /// Reserve one dispatch from an envelope's shared pool, atomically with the
+    /// operation that will spend it. Every child of an envelope draws on the
+    /// same pool, so sibling fan-out cannot exceed the operator's total. A
+    /// repeat for the same operation key is idempotent: the use is already
+    /// held, and it is never released automatically.
+    pub fn reserve_shared_use(
+        &self,
+        root_budget_id: &str,
+        max_dispatches: u32,
+        operation_key: &str,
+    ) -> Result<(), GateError> {
+        if root_budget_id.is_empty() || operation_key.is_empty() {
+            return Err(failure("shared use requires a budget and an operation"));
+        }
+        let _writer = self.writer.lock().map_err(|_| failure("poisoned writer"))?;
+        let mut used = 0u32;
+        for record in self.records_inner()? {
+            if let Record::SharedUse {
+                root_budget_id: budget,
+                key,
+            } = record
+            {
+                if budget != root_budget_id {
+                    continue;
+                }
+                if key == operation_key {
+                    return Ok(());
+                }
+                used = used.saturating_add(1);
+            }
+        }
+        if used >= max_dispatches {
+            return Err(failure("shared dispatch pool exhausted"));
+        }
+        self.append_inner(Record::SharedUse {
+            root_budget_id: root_budget_id.to_string(),
+            key: operation_key.to_string(),
+        })
+    }
+
+    /// Dispatches already reserved from an envelope's pool.
+    pub fn shared_uses(&self, root_budget_id: &str) -> Result<u32, GateError> {
+        let mut used = 0u32;
+        for record in self.records()? {
+            if let Record::SharedUse {
+                root_budget_id: budget,
+                ..
+            } = record
+            {
+                if budget == root_budget_id {
+                    used = used.saturating_add(1);
+                }
+            }
+        }
+        Ok(used)
+    }
+
+    /// The delegation request already recorded for this caller and operation
+    /// ID, if any. Issuance is local and idempotent, so a replay re-validates
+    /// the recorded request instead of minting a second grant.
+    pub fn recorded_grant(
+        &self,
+        caller: &str,
+        operation_id: &str,
+    ) -> Result<Option<DelegationRequest>, GateError> {
+        let key = digest(&(caller, operation_id))?;
+        for record in self.records()? {
+            if let Record::GrantIntent {
+                key: k, request, ..
+            } = record
+            {
+                if k == key {
+                    return Ok(Some(request));
+                }
+            }
+        }
+        Ok(None)
     }
     /// A call refused before dispatch: close the reservation with an explicit
     /// outcome. Nothing ran upstream, so there is nothing to reconcile.
@@ -372,20 +519,28 @@ impl OperationJournal {
         })
     }
     fn is_unresolved(&self, key: &str) -> Result<bool, GateError> {
-        let (tools, deploys) = self.ledger()?;
-        Ok(tools.iter().any(|op| op.key == key) || deploys.iter().any(|op| op.key == key))
+        let ledger = self.ledger()?;
+        Ok(ledger.operations.iter().any(|op| op.key == key)
+            || ledger.deploys.iter().any(|op| op.key == key)
+            || ledger.grants.iter().any(|op| op.key == key))
     }
     pub fn unresolved(&self) -> Result<Vec<UnresolvedOperation>, GateError> {
-        Ok(self.ledger()?.0)
+        Ok(self.ledger()?.operations)
+    }
+    /// Unresolved gate-mediated delegations. Issuance has no external effect,
+    /// so these are replayed read-only rather than treated as uncertain.
+    pub fn unresolved_grants(&self) -> Result<Vec<UnresolvedGrant>, GateError> {
+        Ok(self.ledger()?.grants)
     }
     /// Unresolved deploy operations. Reconciliation never retries them; an
     /// uncertain write stays reserved until read-only evidence is reviewed.
     pub fn unresolved_deploys(&self) -> Result<Vec<UnresolvedDeploy>, GateError> {
-        Ok(self.ledger()?.1)
+        Ok(self.ledger()?.deploys)
     }
-    fn ledger(&self) -> Result<(Vec<UnresolvedOperation>, Vec<UnresolvedDeploy>), GateError> {
+    fn ledger(&self) -> Result<Ledger, GateError> {
         let mut operations = BTreeMap::new();
         let mut deploys = BTreeMap::new();
+        let mut grants = BTreeMap::new();
         for record in self.records()? {
             match record {
                 Record::Intent {
@@ -424,10 +579,30 @@ impl OperationJournal {
                         },
                     );
                 }
+                Record::GrantIntent {
+                    key,
+                    caller,
+                    scope,
+                    request,
+                } => {
+                    grants.insert(
+                        key.clone(),
+                        UnresolvedGrant {
+                            key,
+                            caller,
+                            scope,
+                            request,
+                            state: "reserved".into(),
+                            evidence: None,
+                        },
+                    );
+                }
                 Record::Outcome { key, state } => {
                     if let Some(op) = operations.get_mut(&key) {
                         op.state = state;
                     } else if let Some(op) = deploys.get_mut(&key) {
+                        op.state = state;
+                    } else if let Some(op) = grants.get_mut(&key) {
                         op.state = state;
                     } else {
                         return Err(failure("outcome without intent"));
@@ -440,6 +615,9 @@ impl OperationJournal {
                     } else if let Some(op) = deploys.get_mut(&key) {
                         op.state = "operator_review".into();
                         op.evidence = Some(evidence);
+                    } else if let Some(op) = grants.get_mut(&key) {
+                        op.state = "operator_review".into();
+                        op.evidence = Some(evidence);
                     } else {
                         return Err(failure("review without intent"));
                     }
@@ -448,13 +626,14 @@ impl OperationJournal {
             }
         }
         let open = |s: &str| !matches!(s, "completed" | "refused");
-        Ok((
-            operations
+        Ok(Ledger {
+            operations: operations
                 .into_values()
                 .filter(|o| open(&o.state))
                 .collect(),
-            deploys.into_values().filter(|o| open(&o.state)).collect(),
-        ))
+            deploys: deploys.into_values().filter(|o| open(&o.state)).collect(),
+            grants: grants.into_values().filter(|o| open(&o.state)).collect(),
+        })
     }
     pub fn recover(&self, operator: &str) -> Result<Recovery, GateError> {
         let records = self.records()?;
@@ -807,6 +986,7 @@ mod tests {
             targets: vec!["target-a".into()],
             expected_prior_state_sha256: "a".repeat(64),
             test_report_sha256: "b".repeat(64),
+            child_grant_id: None,
         }
     }
 
@@ -1171,5 +1351,101 @@ mod tests {
         assert!(j.records().is_err());
         drop(j);
         fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod shared_use_tests {
+    use super::*;
+
+    fn temp_journal(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "membrane-shared-use-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn a_pool_admits_exactly_its_budget() {
+        let dir = temp_journal("budget");
+        let journal = OperationJournal::new(dir.clone());
+        journal.reserve_shared_use("env-1", 1, "op-a").unwrap();
+        assert_eq!(journal.shared_uses("env-1").unwrap(), 1);
+        // A sibling child draws on the same pool and finds it empty.
+        let err = journal.reserve_shared_use("env-1", 1, "op-b").unwrap_err();
+        assert!(err.to_string().contains("exhausted"), "{err}");
+        assert_eq!(journal.shared_uses("env-1").unwrap(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_retry_of_the_same_operation_does_not_spend_twice() {
+        let dir = temp_journal("retry");
+        let journal = OperationJournal::new(dir.clone());
+        journal.reserve_shared_use("env-1", 2, "op-a").unwrap();
+        journal.reserve_shared_use("env-1", 2, "op-a").unwrap();
+        assert_eq!(journal.shared_uses("env-1").unwrap(), 1);
+        journal.reserve_shared_use("env-1", 2, "op-b").unwrap();
+        assert_eq!(journal.shared_uses("env-1").unwrap(), 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn separate_envelopes_keep_separate_pools() {
+        let dir = temp_journal("separate");
+        let journal = OperationJournal::new(dir.clone());
+        journal.reserve_shared_use("env-1", 1, "op-a").unwrap();
+        journal.reserve_shared_use("env-2", 1, "op-b").unwrap();
+        assert_eq!(journal.shared_uses("env-1").unwrap(), 1);
+        assert_eq!(journal.shared_uses("env-2").unwrap(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_spent_use_survives_a_restart() {
+        let dir = temp_journal("restart");
+        {
+            let journal = OperationJournal::new(dir.clone());
+            journal.reserve_shared_use("env-1", 1, "op-a").unwrap();
+        }
+        // A fresh instance on the same directory, as after a crash: capacity
+        // must not reappear.
+        let reopened = OperationJournal::new(dir.clone());
+        assert_eq!(reopened.shared_uses("env-1").unwrap(), 1);
+        assert!(reopened.reserve_shared_use("env-1", 1, "op-b").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_siblings_cannot_both_take_the_last_use() {
+        let dir = temp_journal("race");
+        let journal = std::sync::Arc::new(OperationJournal::new(dir.clone()));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for key in ["op-a", "op-b"] {
+            let journal = journal.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                journal.reserve_shared_use("env-1", 1, key).is_ok()
+            }));
+        }
+        let granted: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(granted.iter().filter(|ok| **ok).count(), 1, "{granted:?}");
+        assert_eq!(journal.shared_uses("env-1").unwrap(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_use_needs_a_budget_and_an_operation() {
+        let dir = temp_journal("empty");
+        let journal = OperationJournal::new(dir.clone());
+        assert!(journal.reserve_shared_use("", 1, "op-a").is_err());
+        assert!(journal.reserve_shared_use("env-1", 1, "").is_err());
+        let _ = fs::remove_dir_all(dir);
     }
 }
