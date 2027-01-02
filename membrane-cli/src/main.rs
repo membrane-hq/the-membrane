@@ -99,11 +99,82 @@ async fn effective_relay(relay: &str) -> String {
 static PQC_SEED_HEX: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 static PQC_PUBKEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
-/// The operator ML-DSA-65 signing key, when `--pqc-key-file` is set.
+/// The operator ML-DSA-65 signing key: the explicit `--pqc-key-file` seed, or
+/// the key provisioned beside the Schnorr key so hybrid signing is the default.
+static PQC_PROVISIONED: std::sync::OnceLock<ml_dsa::SigningKey<ml_dsa::MlDsa65>> =
+    std::sync::OnceLock::new();
+
 fn pqc_signing_key() -> Option<ml_dsa::SigningKey<ml_dsa::MlDsa65>> {
-    let hex = PQC_SEED_HEX.get()?.as_deref()?;
-    // Validated at startup; cannot fail here.
-    membrane_core::signature::ml_dsa_signing_key_from_seed_hex(hex).ok()
+    use ml_dsa::{KeyExport, Keypair};
+    if let Some(hex) = PQC_SEED_HEX.get().and_then(|seed| seed.as_deref()) {
+        // Validated at startup; cannot fail here.
+        return membrane_core::signature::ml_dsa_signing_key_from_seed_hex(hex).ok();
+    }
+    PQC_PROVISIONED.get().cloned()
+}
+
+/// Where the operator's ML-DSA-65 seed lives when it is not passed explicitly:
+/// beside the Schnorr key, same directory, `.pqc` appended to the filename.
+fn pqc_key_path(nsec_path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = nsec_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".pqc");
+    nsec_path.with_file_name(name)
+}
+
+/// Hybrid signing is the default for new receipts. An explicit `--pqc-key-file`
+/// or `MEMBRANE_PQC_KEY_FILE` wins; otherwise the operator's sibling key is
+/// used, and if there is none one is generated and written beside the Schnorr
+/// key with mode 0600. `MEMBRANE_PQC_SIGN=off` keeps classical signing for an
+/// operator who needs it.
+///
+/// Returns the ML-DSA-65 verifying key (hex) when hybrid signing is on, so the
+/// caller can print the key an operator must publish in the bundle.
+fn provision_pqc_signing(nsec_path: Option<&std::path::Path>) -> Result<Option<String>> {
+    use membrane_core::signature as sig;
+    use ml_dsa::{KeyExport, Keypair};
+    if let Some(key) = pqc_signing_key() {
+        return Ok(Some(hex::encode(key.verifying_key().to_bytes().as_slice())));
+    }
+    let off = std::env::var("MEMBRANE_PQC_SIGN")
+        .map(|v| v.eq_ignore_ascii_case("off"))
+        .unwrap_or(false);
+    if off {
+        return Ok(None);
+    }
+    let Some(nsec_path) = nsec_path else {
+        return Ok(None);
+    };
+    let path = pqc_key_path(nsec_path);
+    let key = if path.exists() {
+        let text =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        sig::ml_dsa_signing_key_from_seed_hex(&text)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?
+    } else {
+        let (key, _) = sig::generate_ml_dsa_keypair();
+        let seed = hex::encode(key.to_bytes().as_slice());
+        write_secret(&path, &seed).with_context(|| format!("write {}", path.display()))?;
+        key
+    };
+    let pubkey = hex::encode(key.verifying_key().to_bytes().as_slice());
+    let _ = PQC_PROVISIONED.set(key);
+    Ok(Some(pubkey))
+}
+
+fn write_secret(path: &std::path::Path, contents: &str) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// The operator ML-DSA-65 verifying key, when `--pqc-pubkey` is set.
@@ -1161,7 +1232,17 @@ async fn gate_start(
 ) -> Result<()> {
     let relay_owned = effective_relay(relay).await;
     let relay = relay_owned.as_str();
+    let nsec_path = nsec.nsec_file.clone();
     let keys = load_keys(nsec)?;
+    // Hybrid signing is the default for new receipts. With no key anywhere and
+    // no opt-out, one is generated beside the Schnorr key so a fresh install
+    // signs Schnorr + ML-DSA-65 without an extra flag.
+    match provision_pqc_signing(nsec_path.as_deref())? {
+        Some(pubkey) => println!("pqc_pubkey: {pubkey}"),
+        None => tracing::warn!(
+            "classical signing only: no ML-DSA-65 key (set MEMBRANE_PQC_KEY_FILE or unset MEMBRANE_PQC_SIGN=off)"
+        ),
+    }
     let registry = ChannelRegistry::load(registry_path)?;
     let default_iac: IntentAuthorizationCredential =
         serde_json::from_str(&std::fs::read_to_string(iac_path)?)?;
@@ -2472,5 +2553,52 @@ mod cli_tests {
     #[test]
     fn landing_demo_is_not_a_command() {
         assert!(Cli::try_parse_from(["membrane", "landing-demo"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod pqc_default_tests {
+    use super::*;
+    use ml_dsa::{KeyExport, Keypair};
+
+    #[test]
+    fn the_default_key_sits_beside_the_schnorr_key() {
+        let nsec = std::path::Path::new("/keys/operator.nsec");
+        assert_eq!(
+            pqc_key_path(nsec),
+            std::path::PathBuf::from("/keys/operator.nsec.pqc")
+        );
+    }
+
+    #[test]
+    fn a_written_seed_reloads_as_the_same_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "membrane-pqc-default-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("operator.nsec.pqc");
+        let (key, _) = membrane_core::signature::generate_ml_dsa_keypair();
+        let seed = hex::encode(key.to_bytes().as_slice());
+        write_secret(&path, &seed).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "seed file must be private");
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let reloaded = membrane_core::signature::ml_dsa_signing_key_from_seed_hex(&text).unwrap();
+        assert_eq!(
+            hex::encode(reloaded.verifying_key().to_bytes().as_slice()),
+            hex::encode(key.verifying_key().to_bytes().as_slice())
+        );
+        // create_new refuses to clobber an existing key file.
+        assert!(write_secret(&path, &seed).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
