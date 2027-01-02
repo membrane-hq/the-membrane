@@ -106,9 +106,15 @@ pub struct DeployRequest {
     /// SHA-256 of the target state the operator reviewed before approval.
     pub expected_prior_state_sha256: String,
     pub test_report_sha256: String,
+    /// The gate-issued child grant this call spends, when the caller is an
+    /// agent working under a delegated envelope. Absent for the operator's own
+    /// caller-bound path, and omitted from the canonical bytes when absent so
+    /// existing approvals keep their hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_grant_id: Option<String>,
 }
 
-fn is_sha256_hex(s: &str) -> bool {
+pub(crate) fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -139,6 +145,13 @@ impl DeployRequest {
         }
         if !is_deploy_tool(&self.tool) {
             return Err(DeployError::UnsupportedTool(self.tool.clone()));
+        }
+        if let Some(child_id) = &self.child_grant_id {
+            if !valid_operation_id(child_id) {
+                return Err(DeployError::InvalidArgs(
+                    "child_grant_id must be 1-128 identifier bytes".into(),
+                ));
+            }
         }
         if !valid_operation_id(&self.operation_id) {
             return Err(DeployError::InvalidArgs("operation_id".into()));
@@ -727,6 +740,7 @@ mod tests {
             targets: vec!["target-a".into()],
             expected_prior_state_sha256: "a".repeat(64),
             test_report_sha256: "b".repeat(64),
+            child_grant_id: None,
         }
     }
 

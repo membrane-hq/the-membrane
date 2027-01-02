@@ -51,6 +51,9 @@ pub struct GateServerState {
     pub spend: Option<Arc<crate::routstr::SpendService>>,
     /// Approval gates. None means out-of-scope tool calls are blocked, never held.
     pub approvals: Option<Arc<crate::approval::ApprovalStore>>,
+    /// Gate-mediated delegation. None means the delegation route fails closed,
+    /// exactly like an unconfigured deploy connector.
+    pub delegation: Option<Arc<crate::delegation_issue::DelegationService>>,
 }
 
 pub async fn run_gate_server(state: GateServerState, listen: &str) -> anyhow::Result<()> {
@@ -86,6 +89,7 @@ pub async fn run_gate_server(state: GateServerState, listen: &str) -> anyhow::Re
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/tools/invoke", post(tools_invoke))
         .route("/v1/deploy/invoke", post(deploy_invoke))
+        .route("/v1/grants/delegate", post(grants_delegate))
         .route("/v1/spend/chat", post(spend_chat))
         .route("/v1/approvals", get(approvals_list))
         .route("/v1/approvals/{id}/decision", post(approvals_decide))
@@ -463,6 +467,68 @@ async fn hold_or_resume(
     }
 }
 
+/// Gate-mediated delegation route. The caller authenticates as itself against
+/// this exact typed request; the operator-installed envelope decides what it
+/// may hand to a registered worker, and the gate journals the operation so a
+/// retry resolves to the same child. No approval is involved: a child is
+/// narrower authority, not new authority.
+async fn grants_delegate(
+    State(state): State<GateServerState>,
+    headers: HeaderMap,
+    request: Result<
+        Json<crate::delegation_issue::DelegationRequest>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> Response {
+    if let Some(response) = require_edge_assertion(&state, &headers, "delegate").await {
+        return response;
+    }
+    let Some(delegation) = state.delegation.clone() else {
+        let err = GateError::Registry("delegation is not configured".into());
+        record_denied(&state, &err, "delegate");
+        return gate_error_response(err);
+    };
+    let req = match request {
+        Ok(Json(req)) => req,
+        Err(rejection) => {
+            record_denied(
+                &state,
+                &GateError::Registry("invalid JSON request".into()),
+                "delegate",
+            );
+            return rejection.into_response();
+        }
+    };
+    let mut identity = None;
+    let issued: Result<crate::delegation::ChildGrant, GateError> = (|| {
+        let iac = load_iac(&headers, state.default_iac.as_ref())?;
+        let proof = load_caller_proof(&headers)?;
+        let caller = state.gate.authenticate_caller(
+            &iac,
+            &proof,
+            "/v1/grants/delegate",
+            &req,
+            now_secs(),
+        )?;
+        identity = Some(caller.clone());
+        let snapshot = state.gate.policy_snapshot(&caller)?;
+        let policy = crate::delegation::PolicyBinding {
+            digest: snapshot.digest,
+            revision: snapshot.revision,
+        };
+        delegation
+            .issue(&caller, "delegation", &req, &policy, now_secs())
+            .map_err(|e| GateError::Delegation(e.to_string()))
+    })();
+    match issued {
+        Ok(child) => (StatusCode::OK, Json(child)).into_response(),
+        Err(err) => {
+            record_denied_identity(&state, &err, "delegate", identity);
+            gate_error_response(err)
+        }
+    }
+}
+
 /// Production deploy route: `deploy.apply` / `deploy.remove` with typed fields,
 /// the same caller authentication as the GitHub route, deploy-target
 /// authorization, an operator hold bound to the exact typed request and a
@@ -537,6 +603,74 @@ async fn deploy_invoke(
         return gate_error_response(err);
     }
     dispatch_deploy_invoke(&state, &headers, &req, identity, None).await
+}
+
+/// A deploy call that names a child grant must satisfy that child, its
+/// envelope and the policy the gate accepts now, and it must reserve one
+/// dispatch from the envelope's shared pool. Without a child grant ID the
+/// operator's own caller-bound path is unchanged.
+fn authorize_child_grant(
+    state: &GateServerState,
+    req: &DeployRequest,
+    snapshot: Option<&crate::policy_snapshot::PolicySnapshot>,
+    caller: &str,
+    now: i64,
+) -> Result<(), GateError> {
+    let Some(child_id) = req.child_grant_id.as_deref() else {
+        return Ok(());
+    };
+    let delegation = state.delegation.as_ref().ok_or_else(|| {
+        GateError::Delegation("delegation is not configured for this gate".into())
+    })?;
+    let store = delegation.store();
+    let child = store
+        .get_child(child_id)
+        .map_err(|e| GateError::Delegation(e.to_string()))?;
+    if child.subject != caller {
+        return Err(GateError::Delegation(format!(
+            "child grant {} is bound to another caller",
+            child.child_id
+        )));
+    }
+    let envelope = store
+        .get(&child.parent_id)
+        .map_err(|e| GateError::Delegation(e.to_string()))?;
+    if store
+        .is_revoked(&envelope.envelope_id)
+        .map_err(|e| GateError::Delegation(e.to_string()))?
+    {
+        return Err(GateError::Delegation(format!(
+            "envelope {} is revoked",
+            envelope.envelope_id
+        )));
+    }
+    let snapshot = snapshot.ok_or_else(|| {
+        GateError::Delegation("no accepted policy snapshot for this caller".into())
+    })?;
+    let policy = crate::delegation::PolicyBinding {
+        digest: snapshot.digest.clone(),
+        revision: snapshot.revision,
+    };
+    let chain = crate::delegation::GrantChain::new(&envelope, &child);
+    chain
+        .validate(now, &policy)
+        .map_err(|e| GateError::Delegation(e.to_string()))?;
+    let action = crate::delegation::DeployAction::from_tool_id(&req.tool)
+        .ok_or_else(|| GateError::Delegation(format!("{} is not a deploy action", req.tool)))?;
+    for target in &req.targets {
+        chain
+            .permits(action, &req.artifact_sha256, target)
+            .map_err(|e| GateError::Delegation(e.to_string()))?;
+    }
+    // One dispatch from the envelope's pool, reserved with the operation. A
+    // sibling child finds the pool empty rather than spending it twice.
+    let operation_key = format!("{caller}:{}", req.operation_id);
+    state.operations.reserve_shared_use(
+        &child.root_budget_id,
+        envelope.max_dispatches,
+        &operation_key,
+    )?;
+    Ok(())
 }
 
 async fn dispatch_deploy_invoke(
@@ -1650,6 +1784,12 @@ async fn handle_deploy_invoke(
     let reservation = state
         .operations
         .reserve_deploy_in_scope(caller, &iac.scope_id, req)?;
+    if let Err(err) = authorize_child_grant(state, req, snapshot.as_ref(), caller, now) {
+        // Nothing has been dispatched, so the reservation closes as refused
+        // rather than staying open for reconciliation.
+        let _ = state.operations.finish_refused(&reservation);
+        return Err(err);
+    }
     let publication = state.operations.begin_publication()?;
     let outcome = state
         .gate
@@ -2231,6 +2371,144 @@ mod tool_invoke_policy_tests {
             .contains("operator bearer token required"));
     }
 
+    mod grants_delegate_tests {
+        use super::*;
+        use crate::delegation::{DeployAction, OperatorEnvelope};
+        use crate::delegation_issue::{DelegationRequest, DelegationService, EnvelopeStore};
+        use crate::operations::OperationJournal;
+
+        const ART: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+        fn temp_dir() -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(Keys::generate().public_key().to_hex());
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn envelope_for(
+            state: &GateServerState,
+            caller: &str,
+            snapshot_digest: &str,
+            rev: u64,
+        ) -> OperatorEnvelope {
+            let _ = state;
+            OperatorEnvelope {
+                schema_version: crate::deploy::DEPLOY_SCHEMA_VERSION,
+                envelope_id: "env-1".into(),
+                issuer: "operator".into(),
+                subject: caller.into(),
+                delegate_to: "worker-1".into(),
+                audience: "gate".into(),
+                actions: vec![DeployAction::Apply],
+                artifacts: vec![ART.into()],
+                targets: vec!["target-a".into()],
+                not_before: now_secs() - 60,
+                expires_at: now_secs() + 600,
+                max_dispatches: 1,
+                max_delegation_depth: 1,
+                policy_digest: snapshot_digest.into(),
+                policy_revision: rev,
+            }
+        }
+
+        fn request(target: &str) -> DelegationRequest {
+            DelegationRequest {
+                schema_version: crate::deploy::DEPLOY_SCHEMA_VERSION,
+                operation_id: "deleg-1".into(),
+                parent_id: "env-1".into(),
+                subject: "worker-1".into(),
+                actions: vec![DeployAction::Apply],
+                artifacts: vec![ART.into()],
+                targets: vec![target.into()],
+                not_before: now_secs() - 30,
+                expires_at: now_secs() + 300,
+                max_dispatches: 1,
+            }
+        }
+
+        async fn send(
+            state: &GateServerState,
+            req: &DelegationRequest,
+        ) -> (StatusCode, serde_json::Value) {
+            let proof = membrane_core::caller::CallerProof::sign(
+                state.gate.publisher().keys(),
+                &state.gate.caller_audience(),
+                "/v1/grants/delegate",
+                req,
+                state.default_iac.as_ref().unwrap(),
+                now_secs(),
+                Keys::generate().public_key().to_hex(),
+            )
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-membrane-caller-proof",
+                serde_json::to_string(&proof).unwrap().parse().unwrap(),
+            );
+            let response =
+                grants_delegate(State(state.clone()), headers, Ok(Json(req.clone()))).await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(json!(null)),
+            )
+        }
+
+        fn wired_state() -> (GateServerState, std::path::PathBuf) {
+            let dir = temp_dir();
+            let (mut state, _) = test_state(vec![], vec![]);
+            let caller = state.gate.publisher_pubkey_hex();
+            let snapshot = state.gate.policy_snapshot(&caller).unwrap();
+            let store = EnvelopeStore::open(dir.join("envelopes")).unwrap();
+            store
+                .install(&envelope_for(
+                    &state,
+                    &caller,
+                    &snapshot.digest,
+                    snapshot.revision,
+                ))
+                .unwrap();
+            let operations = Arc::new(OperationJournal::new(dir.join("journal")));
+            state.operations = operations.clone();
+            state.delegation = Some(Arc::new(DelegationService::new(store, operations)));
+            (state, dir)
+        }
+
+        #[tokio::test]
+        async fn an_envelope_subject_can_issue_a_child_without_an_approval() {
+            let (state, dir) = wired_state();
+            let (status, body) = send(&state, &request("target-a")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["child_id"], "env-1-deleg-1");
+            assert_eq!(body["subject"], "worker-1");
+            assert_eq!(body["targets"][0], "target-a");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[tokio::test]
+        async fn a_request_outside_the_envelope_is_refused() {
+            let (state, dir) = wired_state();
+            let (status, body) = send(&state, &request("target-b")).await;
+            assert_ne!(status, StatusCode::OK, "{body}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[tokio::test]
+        async fn an_unconfigured_gate_refuses_the_route() {
+            let (mut state, _) = test_state(vec![], vec![]);
+            state.delegation = None;
+            let (status, body) = send(&state, &request("target-a")).await;
+            assert_ne!(status, StatusCode::OK, "{body}");
+            assert!(body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not configured"));
+        }
+    }
+
     fn test_state(
         tools: Vec<String>,
         repos: Vec<String>,
@@ -2318,6 +2596,7 @@ mod tool_invoke_policy_tests {
             deploy: None,
             spend: None,
             approvals: None,
+            delegation: None,
         };
         (state, iac)
     }
@@ -2943,6 +3222,7 @@ mod tool_invoke_policy_tests {
                 targets: vec!["target-a".into()],
                 expected_prior_state_sha256: "a".repeat(64),
                 test_report_sha256: "b".repeat(64),
+                child_grant_id: None,
             }
         }
 
@@ -4473,6 +4753,7 @@ mod tool_invoke_policy_tests {
                 targets: vec![TARGET.into()],
                 expected_prior_state_sha256: prior.into(),
                 test_report_sha256: "f".repeat(64),
+                child_grant_id: None,
             }
         }
 
@@ -4782,6 +5063,130 @@ mod tool_invoke_policy_tests {
                 assert_eq!(rig.writes.load(Ordering::SeqCst), 1);
                 assert_eq!(target_state(&rig).await, installed);
             }
+        }
+
+        #[tokio::test]
+        async fn sibling_children_cannot_both_spend_the_last_dispatch() {
+            use crate::delegation::{ChildGrant, DeployAction, OperatorEnvelope};
+            use crate::delegation_issue::{DelegationService, EnvelopeStore};
+
+            let rig = rig(false).await;
+            let artifact =
+                serde_json::to_vec(&json!({"max_count": 7, "schema_version": 1})).unwrap();
+            let digest = rig.store.stage(&artifact).unwrap();
+            let prior = target_state(&rig).await["state_sha256"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // This caller holds the deploy tool grant, so nothing is held: the
+            // only thing that can stop a sibling is the shared pool.
+            let mut state = rig.state.clone();
+            let caller = state
+                .default_iac
+                .as_ref()
+                .unwrap()
+                .caller_pubkey
+                .clone()
+                .unwrap();
+            let mut registry = state.gate.registry().clone();
+            for grant in registry.identities.values_mut() {
+                grant.tool_allowlist = vec![TOOL_DEPLOY_APPLY.into()];
+            }
+            state.gate = Arc::new(Gate::new(
+                registry,
+                BusPublisher::new(BusPublisherConfig {
+                    relay_url: "memory://delegation-fanout".into(),
+                    keys: state.gate.publisher().keys().clone(),
+                }),
+            ));
+
+            let snapshot = state.gate.policy_snapshot(&caller).unwrap();
+            let store = EnvelopeStore::open(rig.store_dir.join("envelopes")).unwrap();
+            let envelope = OperatorEnvelope {
+                schema_version: DEPLOY_SCHEMA_VERSION,
+                envelope_id: "env-race".into(),
+                issuer: "operator".into(),
+                subject: "orchestrator".into(),
+                delegate_to: caller.clone(),
+                audience: "gate".into(),
+                actions: vec![DeployAction::Apply],
+                artifacts: vec![digest.clone()],
+                targets: vec![TARGET.into()],
+                not_before: now_secs() - 60,
+                expires_at: now_secs() + 600,
+                // One dispatch for the whole envelope: two children, one slot.
+                max_dispatches: 1,
+                max_delegation_depth: 1,
+                policy_digest: snapshot.digest.clone(),
+                policy_revision: snapshot.revision,
+            };
+            store.install(&envelope).unwrap();
+            for child_id in ["child-a", "child-b"] {
+                store
+                    .install_child(&ChildGrant {
+                        schema_version: DEPLOY_SCHEMA_VERSION,
+                        child_id: child_id.into(),
+                        parent_id: envelope.envelope_id.clone(),
+                        parent_hash: envelope.hash_hex(),
+                        issuer: envelope.subject.clone(),
+                        subject: caller.clone(),
+                        audience: envelope.audience.clone(),
+                        actions: vec![DeployAction::Apply],
+                        artifacts: vec![digest.clone()],
+                        targets: vec![TARGET.into()],
+                        not_before: now_secs() - 60,
+                        expires_at: now_secs() + 300,
+                        max_dispatches: 1,
+                        delegation_depth_remaining: 0,
+                        root_budget_id: envelope.envelope_id.clone(),
+                        policy_digest: snapshot.digest.clone(),
+                        policy_revision: snapshot.revision,
+                    })
+                    .unwrap();
+            }
+            state.delegation = Some(Arc::new(DelegationService::new(
+                store,
+                Arc::new(OperationJournal::new(
+                    rig.store_dir.join("delegation-journal"),
+                )),
+            )));
+
+            let mut req_a = apply_request(&digest, &prior, "op-race-a");
+            req_a.child_grant_id = Some("child-a".into());
+            let mut req_b = apply_request(&digest, &prior, "op-race-b");
+            req_b.child_grant_id = Some("child-b".into());
+
+            // Both calls are held (this caller's grant does not cover the
+            // tool); approve each, then let them race on the shared pool.
+            let (held_a, held_b) = tokio::join!(send(&state, &req_a), send(&state, &req_b));
+            assert_eq!(held_a.0, StatusCode::ACCEPTED, "{held_a:?}");
+            assert_eq!(held_b.0, StatusCode::ACCEPTED, "{held_b:?}");
+            approve(&state, &held_a.1);
+            approve(&state, &held_b.1);
+
+            let (first, second) = tokio::join!(send(&state, &req_a), send(&state, &req_b));
+            let granted = [first.0, second.0]
+                .iter()
+                .filter(|status| **status == StatusCode::OK)
+                .count();
+            assert_eq!(granted, 1, "{first:?} {second:?}");
+            let refused = if first.0 == StatusCode::OK {
+                &second
+            } else {
+                &first
+            };
+            let reason = refused.1["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                reason.contains("pool exhausted"),
+                "sibling was refused for the wrong reason: {reason}"
+            );
+            // Exactly one write reached the target: the pool is what stopped
+            // the sibling, not luck in the executor.
+            assert_eq!(rig.writes.load(Ordering::SeqCst), 1);
         }
 
         #[tokio::test]
